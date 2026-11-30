@@ -8,10 +8,10 @@ On 2026-11-30, Codex CLI 0.170.0 produced a synthetic calculator draft and its u
 python -m evals.live_transfer --model opencode/deepseek-v4.1-flash-free
 ```
 
-This is a single synthetic feasibility result. It requires working model access for both local CLIs.
+Two runs of this synthetic case passed. The repeat took roughly 21 seconds for the sender and 20 seconds for the receiver. The trial requires working model access for both local CLIs.
 
 ## Hosted receiver
 
 The synthetic public fixture adds a line to the README and selects one executable untracked text file. The sender also creates an excluded dummy environment file. The local macOS sender published the reviewed bundle to the project's custom checkpoint ref and confirmed an identical retry. The hosted workflow fetches the fixture over HTTPS. It imports into a fresh worktree and database and checks the review digest, restored fingerprint, file contents and executable mode, sender receipt, and excluded file.
 
-The [Hosted handoff verification workflow](https://github.com/archit15singh/portable-agent-handoff/actions/workflows/hosted-handoff.yml) is reproducible without model credentials. The agent continuation and hosted file transfer are separate trials.
+The GitHub-hosted Linux receiver passed those checks against the macOS sender's checkpoint. The workflow is reproducible without model credentials. The agent continuation and hosted file transfer are separate trials. [Hosted run](https://github.com/archit15singh/portable-agent-handoff/actions/runs/46394915756/job/141766362609)

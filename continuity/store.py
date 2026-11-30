@@ -135,11 +135,12 @@ class Store:
             conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint, task))
         return {"checkpoint": checkpoint, "digest": digest, "base": base}
 
-    def manifest(self, task, *, with_patch=False):
+    def manifest(self, task, *, with_patch=False, with_check_commands=False):
         with self.connection() as conn:
             owner = self.task(conn, task)
             snapshot = self.latest(conn, owner)
-            return self._manifest(conn, owner, snapshot, with_patch=with_patch)
+            return self._manifest(conn, owner, snapshot, with_patch=with_patch,
+                                  with_check_commands=with_check_commands)
 
     def import_handoff(self, handoff, repository, destination, *, reconcile_base=None):
         artifact = handoff.artifact
@@ -213,9 +214,9 @@ class Store:
         }
 
     @staticmethod
-    def _manifest(conn, owner, snapshot, *, with_patch=False):
+    def _manifest(conn, owner, snapshot, *, with_patch=False, with_check_commands=False):
         evidence = conn.execute(
-            """SELECT e.id, c.digest, e.exit_code, e.output_hash, e.environment FROM evidence e
+            """SELECT e.id, c.digest, e.exit_code, e.output_hash, e.environment, e.command FROM evidence e
                JOIN checkpoint c ON c.id=e.checkpoint WHERE e.task=? ORDER BY e.rowid""",
             (owner["id"],),
         )
@@ -234,7 +235,8 @@ class Store:
             "artifact": artifact,
             "verification": [
                 {"id": item["id"], "snapshot_sha256": item["digest"], "exit": item["exit_code"],
-                 "log_sha256": item["output_hash"], "environment": json.loads(item["environment"])}
+                 "log_sha256": item["output_hash"], "environment": json.loads(item["environment"]),
+                 **({"command": json.loads(item["command"])} if with_check_commands else {})}
                 for item in evidence
             ],
             "operations": [dict(item) for item in operations],

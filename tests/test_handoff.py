@@ -253,3 +253,20 @@ class PortableHandoffTests(unittest.TestCase):
         retry = publish_handoff(self.source, "handoffs", handoff, handoff.payload_digest)
         self.assertTrue(retry["already_present"])
         self.assertEqual(retry["object_id"], first["object_id"])
+
+    def test_review_can_show_patch_and_opt_in_to_historical_verification_argv(self):
+        self.assertEqual(self.record["version"], 1)
+        self.assertNotIn("command", self.record["verification"][0])
+        expanded = self.command(self.sender_db, "export-handoff", self.task, "--include-check-commands")
+        self.assertEqual(expanded["version"], 2)
+        self.bundle.write_text(json.dumps(expanded))
+        review = self.command(self.receiver_db, "inspect-handoff", self.bundle, "--repository",
+                              self.clone, "--show-patch")
+        self.assertIn("+VALUE = 3", review["git_patch"])
+        self.assertEqual(review["verification"][0]["command"][-1], "from calc import VALUE; assert VALUE == 3")
+        self.assertEqual(review["verification_source"], "sender_reported")
+        imported = self.receive()
+        self.assertEqual(imported["digest"], self.record["artifact"]["sha256"])
+        stored = self.command(self.receiver_db, "inspect", self.task)
+        self.assertEqual(stored["verification"], [])
+        self.assertEqual(stored["sender_reported_verification"], expanded["verification"])

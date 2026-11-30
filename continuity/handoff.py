@@ -116,7 +116,8 @@ class Handoff:
     @classmethod
     def from_record(cls, record):
         object_fields(record, ("format", "version", "task", "objective", "context", "artifact", "verification"))
-        if record["format"] != FORMAT or type(record["version"]) is not int or record["version"] != 1:
+        version = record["version"]
+        if record["format"] != FORMAT or type(version) is not int or version not in (1, 2):
             raise ContinuityError("Unsupported handoff format or version")
         hexadecimal(record["task"], (32,))
         artifact = object_fields(record["artifact"], ("id", "base", "sha256", "selected_untracked",
@@ -140,8 +141,11 @@ class Handoff:
             raise ContinuityError("Handoff snapshot checksum is invalid")
         if not isinstance(record["verification"], list):
             raise ContinuityError("Invalid verification receipts")
+        receipt_keys = ("id", "snapshot_sha256", "exit", "log_sha256", "environment")
+        if version == 2:
+            receipt_keys += ("command",)
         for receipt in record["verification"]:
-            object_fields(receipt, ("id", "snapshot_sha256", "exit", "log_sha256", "environment"))
+            object_fields(receipt, receipt_keys)
             hexadecimal(receipt["id"], (32,))
             hexadecimal(receipt["log_sha256"], (64,))
             if receipt["snapshot_sha256"] != digest or type(receipt["exit"]) is not int:
@@ -149,13 +153,17 @@ class Handoff:
             environment = object_fields(receipt["environment"], ("os", "architecture", "runner_python", "git"))
             if not all(isinstance(value, str) for value in environment.values()):
                 raise ContinuityError("Invalid verification environment")
+            if version == 2:
+                argv = strings(receipt["command"])
+                if not argv or not argv[0] or any("\0" in arg for arg in argv):
+                    raise ContinuityError("Invalid historical verification command")
         return cls(record, patch)
 
     @classmethod
     def read(cls, path):
         with open(path, "rb") as source:
-            data = source.read(MAX_BYTES + 1)
-        return cls.decode(data)
+            data = source.read(MAX_BYTES + 2)
+        return cls.decode(data.removesuffix(b"\n"))
 
     @classmethod
     def decode(cls, data):
@@ -167,10 +175,10 @@ class Handoff:
             raise ContinuityError("Invalid handoff JSON") from error
 
     @classmethod
-    def export(cls, manifest):
+    def export(cls, manifest, *, with_check_commands=False):
         keys = ("task", "objective", "context", "artifact", "verification")
         record = {key: manifest[key] for key in keys}
-        record.update(format=FORMAT, version=1)
+        record.update(format=FORMAT, version=2 if with_check_commands else 1)
         record["context"] = {"note": record["context"]["note"], **{
             key: record["context"].get(key, []) for key in CONTEXT_LISTS
         }}
@@ -182,7 +190,7 @@ class Handoff:
             raise ContinuityError("Handoff exceeds the 16 MiB size limit")
         return cls.from_record(record)
 
-    def inspect(self, repository, *, preview_reconcile=False, publication=False):
+    def inspect(self, repository, *, preview_reconcile=False, publication=False, show_patch=False):
         repository = root(repository)
         base = self.artifact["base"]
         resolved = git(repository, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
@@ -224,6 +232,8 @@ class Handoff:
         }
         if preview_reconcile:
             result["reconciliation"], _ = self.reconcile(repository, destination)
+        if show_patch:
+            result["git_patch"] = self.patch.decode("utf-8", errors="backslashreplace")
         return result
 
     def reconcile(self, repository, destination):
