@@ -27,6 +27,8 @@ Use a separate receiver database and an unused worktree path. The receiver clone
    Add `--include-check-commands` to opt in to the actual verification arguments. Review the arguments and any paths before sharing.
 5. On the receiver, run `continuity inspect-handoff handoff.json --repository /path/to/receiver-clone`. Restore with `continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/receiver-clone --into /path/to/new-worktree`. Save the new token and recovery key privately before continuing.
 
+Use `export-handoff TASK --with-lineage` to include checkpoint ancestry and historical verification in a v3 bundle. The default export still supports earlier receivers. When starting a new checkpoint for a repeated handoff, choose the lineage format before publishing its immutable ref.
+
 Import restores the saved commit into a fresh, detached worktree and checks the result against the original fingerprint. It leaves the clone's current branch in place. Imported test results are historical assertions from the sender. Verify locally with the new owner token when current evidence is required.
 
 ### Restore after the receiver branch moved

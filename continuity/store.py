@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS handoff_import (
     task TEXT PRIMARY KEY REFERENCES task(id), payload_sha256 TEXT NOT NULL,
     destination TEXT NOT NULL, receipts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checkpoint_lineage (
+    checkpoint TEXT PRIMARY KEY REFERENCES checkpoint(id), ancestors TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS received_verification (
+    task TEXT NOT NULL REFERENCES task(id), checkpoint TEXT NOT NULL, id TEXT NOT NULL,
+    receipt TEXT NOT NULL, PRIMARY KEY (task, checkpoint, id)
+);
 """
 
 
@@ -132,15 +139,73 @@ class Store:
             conn.execute("INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                          (checkpoint, task, base, patch, digest, json.dumps(includes), note,
                           json.dumps(context or {})))
+            ancestors = self.ancestors(conn, current["checkpoint"])
+            if current["checkpoint"]:
+                parent = self.latest(conn, current)
+                ancestors.append({"id": parent["id"], "sha256": parent["digest"]})
+            self.save_lineage(conn, checkpoint, ancestors)
             conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint, task))
         return {"checkpoint": checkpoint, "digest": digest, "base": base}
 
-    def manifest(self, task, *, with_patch=False, with_check_commands=False):
+    @staticmethod
+    def ancestors(conn, checkpoint):
+        row = conn.execute("SELECT ancestors FROM checkpoint_lineage WHERE checkpoint = ?", (checkpoint,)).fetchone()
+        return json.loads(row["ancestors"]) if row else []
+
+    @staticmethod
+    def save_lineage(conn, checkpoint, ancestors):
+        conn.execute("INSERT INTO checkpoint_lineage VALUES (?, ?)", (checkpoint, json.dumps(ancestors)))
+
+    @staticmethod
+    def save_received_verification(conn, task, handoff):
+        items = [
+            {"checkpoint": handoff.artifact["id"], "receipt": receipt}
+            for receipt in handoff.record["verification"]
+        ] + handoff.record.get("historical_verification", [])
+        for item in items:
+            receipt = item["receipt"]
+            conn.execute("INSERT OR IGNORE INTO received_verification VALUES (?, ?, ?, ?)",
+                         (task, item["checkpoint"], receipt["id"], json.dumps(receipt, sort_keys=True)))
+
+    @staticmethod
+    def history(conn, task, snapshot, ancestors, *, with_commands=False):
+        snapshots = {item["id"]: item["sha256"] for item in ancestors}
+        snapshots[snapshot["id"]] = snapshot["digest"]
+        history = {}
+        rows = conn.execute("SELECT checkpoint, receipt FROM received_verification WHERE task = ?", (task,))
+        for row in rows:
+            receipt = json.loads(row["receipt"])
+            if snapshots.get(row["checkpoint"]) == receipt["snapshot_sha256"]:
+                if not with_commands:
+                    receipt.pop("command", None)
+                history[row["checkpoint"], receipt["id"]] = receipt
+        rows = conn.execute(
+            """SELECT e.*, c.digest FROM evidence e JOIN checkpoint c ON c.id = e.checkpoint
+               WHERE e.task = ? AND e.checkpoint != ?""",
+            (task, snapshot["id"]),
+        )
+        for row in rows:
+            if snapshots.get(row["checkpoint"]) == row["digest"]:
+                history[row["checkpoint"], row["id"]] = {
+                    "id": row["id"], "snapshot_sha256": row["digest"], "exit": row["exit_code"],
+                    "log_sha256": row["output_hash"], "environment": json.loads(row["environment"]),
+                    **({"command": json.loads(row["command"])} if with_commands else {}),
+                }
+        return [{"checkpoint": checkpoint, "receipt": receipt}
+                for (checkpoint, _), receipt in sorted(history.items())]
+
+    def manifest(self, task, *, with_patch=False, with_check_commands=False, with_lineage=False):
         with self.connection() as conn:
             owner = self.task(conn, task)
             snapshot = self.latest(conn, owner)
-            return self._manifest(conn, owner, snapshot, with_patch=with_patch,
-                                  with_check_commands=with_check_commands)
+            result = self._manifest(conn, owner, snapshot, with_patch=with_patch,
+                                    with_check_commands=with_check_commands, current_only=with_lineage)
+            if with_lineage:
+                result["lineage"] = self.ancestors(conn, snapshot["id"])
+                result["historical_verification"] = self.history(
+                    conn, task, snapshot, result["lineage"], with_commands=with_check_commands,
+                )
+            return result
 
     def import_handoff(self, handoff, repository, destination, *, reconcile_base=None):
         artifact = handoff.artifact
@@ -198,6 +263,11 @@ class Store:
                     "INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (checkpoint_id, task_id, base, patch, digest, json.dumps(selected), note, json.dumps(context)),
                 )
+                ancestors = list(handoff.record.get("lineage", ()))
+                if reconcile_base:
+                    ancestors.append({"id": artifact["id"], "sha256": artifact["sha256"]})
+                self.save_lineage(conn, checkpoint_id, ancestors)
+                self.save_received_verification(conn, task_id, handoff)
                 conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint_id, task_id))
                 conn.execute(
                     "INSERT INTO handoff_import VALUES (?, ?, ?, ?)",
@@ -214,11 +284,11 @@ class Store:
         }
 
     @staticmethod
-    def _manifest(conn, owner, snapshot, *, with_patch=False, with_check_commands=False):
+    def _manifest(conn, owner, snapshot, *, with_patch=False, with_check_commands=False, current_only=False):
         evidence = conn.execute(
             """SELECT e.id, c.digest, e.exit_code, e.output_hash, e.environment, e.command FROM evidence e
-               JOIN checkpoint c ON c.id=e.checkpoint WHERE e.task=? ORDER BY e.rowid""",
-            (owner["id"],),
+               JOIN checkpoint c ON c.id=e.checkpoint WHERE e.task=? AND (? IS NULL OR c.id=?) ORDER BY e.rowid""",
+            (owner["id"], snapshot["id"] if current_only else None, snapshot["id"]),
         )
         operations = conn.execute("SELECT id, status FROM operation WHERE task=? ORDER BY rowid",
                                   (owner["id"],))
