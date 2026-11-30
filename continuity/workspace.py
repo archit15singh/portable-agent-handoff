@@ -49,12 +49,16 @@ def capture(path, includes):
         index = git(path, "ls-files", "--stage", "-z", env=env)
         if any(entry.startswith(b"160000 ") for entry in index.split(b"\0")):
             raise ContinuityError("Git submodules are outside the snapshot contract")
-        patch = git(
-            path, "diff", "--cached", "--binary", "--full-index", "--no-color",
-            "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/",
-            "--dst-prefix=b/", base, "--", env=env,
-        )
+        patch = index_patch(path, base, env)
     return base, patch
+
+
+def index_patch(path, base, env):
+    return git(
+        path, "diff", "--cached", "--binary", "--full-index", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/",
+        "--dst-prefix=b/", base, "--", env=env,
+    )
 
 
 def fingerprint(base, patch):

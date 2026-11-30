@@ -14,3 +14,15 @@ python -m unittest discover -s tests -v
 ```
 
 The [delivery prompts](docs/delivery-prompts.md) define the end-to-end acceptance checks and merge loop.
+
+## Transfer a checkpoint between clones
+
+Use a separate receiver database and an unused worktree path. The receiver clone needs the saved base commit.
+
+1. On the sender, use `continuity --db sender.sqlite start /path/to/source --objective "Continue the change"`. Keep the returned owner token and recovery key private. Set `CONTINUITY_OWNER` to the token for the checkpoint command.
+2. Save selected work with `continuity --db sender.sqlite checkpoint TASK --include repro.dat --note "What remains"`. Repeat `--include` for each selected untracked file.
+3. Optionally record a check with `continuity --db sender.sqlite verify TASK --command 'python -m unittest'`. Export with `continuity --db sender.sqlite export-handoff TASK > handoff.json`.
+4. Review the notes and patch before sending the file. The patch is base64-encoded Git data under `artifact.git_binary_patch_base64`. It can contain source code and data from changed tracked files. The export carries sender-reported verification, without local ownership or recovery credentials.
+5. On the receiver, run `continuity inspect-handoff handoff.json --repository /path/to/receiver-clone`. Restore with `continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/receiver-clone --into /path/to/new-worktree`. Save the new token and recovery key privately before continuing.
+
+Import restores the saved commit into a fresh, detached worktree and checks the result against the original fingerprint. It leaves the clone's current branch in place. Imported test results are historical assertions from the sender. Verify locally with the new owner token when current evidence is required.
