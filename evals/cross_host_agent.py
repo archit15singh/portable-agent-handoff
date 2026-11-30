@@ -17,7 +17,7 @@ from continuity.workspace import git
 
 BASE = "dd149eb3129d887a22202c3fafa5ceb0e0d7018d"
 CHECKPOINT = "65890c7514b544a6b57ed3a58ed3d830"
-PAYLOAD = "39992558b7974801763e726f138d7a1dfce4275936d6c3d8457f0196de66c4"
+PAYLOAD = "39992558b7974801763e726f138d7a1dfce4275936d6c6c3d8457f0196de66c4"
 SNAPSHOT = "f123f4b82a48ee1a9fbebac255bdab6abc49e1f8f26b248e6e29aa587491b630"
 REPRO_SHA = "c348a96c5bd61f08f98993af143bd2d708c0fce9204bb30efeb6252865311739"
 MODELS = ["opencode/deepseek-v4.1-flash-free", "opencode/mimo-v2.6-flash-free"]
