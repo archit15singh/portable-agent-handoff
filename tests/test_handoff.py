@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -303,3 +304,114 @@ class PortableHandoffTests(unittest.TestCase):
                 self.bundle.write_text(json.dumps(record))
                 self.assertIn("repeated checkpoint", self.receive(code=2)["error"])
                 self.assertFalse(self.into.exists())
+
+    def successor(self, note="Next checkpoint"):
+        initial = self.command(self.sender_db, "export-handoff", self.task, "--with-lineage")
+        self.bundle.write_text(json.dumps(initial))
+        imported = self.receive()
+        (self.into / "calc.py").write_text("VALUE = 5\n")
+        self.command(self.receiver_db, "checkpoint", self.task, "--include", "repro.dat",
+                     "--note", "Intermediate", owner=imported["token"])
+        (self.into / "calc.py").write_text("VALUE = 6\n")
+        self.command(self.receiver_db, "checkpoint", self.task, "--include", "repro.dat",
+                     "--note", note, owner=imported["token"])
+        bundle = self.command(self.receiver_db, "export-handoff", self.task, "--with-lineage")
+        self.bundle.write_text(json.dumps(bundle))
+        return initial, imported, bundle
+
+    def review_local(self, database, repository):
+        return self.command(database, "inspect-handoff", self.bundle, "--repository", repository, "--local-task")
+
+    def adopt(self, database, repository, destination, review, token, *, code=0, extra=()):
+        return self.command(database, "import-handoff", self.bundle, "--repository", repository, "--into", destination,
+                            "--adopt", review["adoption"]["local_checkpoint"], "--reviewed-sha256",
+                            review["payload_sha256"], *extra, owner=token, code=code)
+
+    def test_one_task_can_travel_a_to_b_to_a_to_b(self):
+        initial, recipient, successor = self.successor()
+        return_path = self.folder / "returned"
+        reviewed = self.review_local(self.sender_db, self.source)
+        self.assertEqual(reviewed["adoption"], {
+            "state": "successor", "local_checkpoint": initial["artifact"]["id"], "local_workspace_matches": True,
+        })
+        self.assertEqual(len(successor["lineage"]), 2)
+        self.assertEqual(successor["historical_verification"][0]["checkpoint"], initial["artifact"]["id"])
+        adopted = self.adopt(self.sender_db, self.source, return_path, reviewed, self.owner)
+        self.assertEqual(adopted["task"], self.task)
+        self.assertEqual((return_path / "calc.py").read_text(), "VALUE = 6\n")
+        self.assertEqual((self.source / "calc.py").read_text(), "VALUE = 3\n")
+        replay = self.adopt(self.sender_db, self.source, return_path, reviewed, self.owner)
+        self.assertTrue(replay["already_imported"])
+        self.assertNotIn("token", replay)
+        self.assertIn("Stale", self.command(self.sender_db, "checkpoint", self.task, "--note", "Old owner",
+                                            owner=self.owner, code=2)["error"])
+        self.bundle.write_text(json.dumps(initial))
+        self.assertEqual(self.review_local(self.sender_db, self.source)["adoption"]["state"], "older")
+        self.bundle.write_text(json.dumps(successor))
+        self.assertEqual(self.review_local(self.sender_db, self.source)["adoption"]["state"], "already_applied")
+        (return_path / "calc.py").write_text("VALUE = 7\n")
+        self.command(self.sender_db, "checkpoint", self.task, "--include", "repro.dat",
+                     "--note", "Third workstation leg", owner=adopted["token"])
+        self.bundle.write_text(json.dumps(self.command(self.sender_db, "export-handoff", self.task, "--with-lineage")))
+        review_b = self.review_local(self.receiver_db, self.clone)
+        final = self.adopt(self.receiver_db, self.clone, self.folder / "returned-twice", review_b, recipient["token"])
+        self.assertEqual((Path(final["workspace"]) / "calc.py").read_text(), "VALUE = 7\n")
+        finished = self.command(self.receiver_db, "inspect", self.task)
+        self.assertEqual(finished["verification"], [])
+        self.assertEqual(finished["historical_verification"][0]["checkpoint"], initial["artifact"]["id"])
+
+    def test_successor_adoption_preserves_unsaved_and_divergent_work(self):
+        _, _, successor = self.successor()
+        review = self.review_local(self.sender_db, self.source)
+        (self.source / "progress.txt").write_text("unsaved")
+        self.assertFalse(self.review_local(self.sender_db, self.source)["adoption"]["local_workspace_matches"])
+        result = self.adopt(self.sender_db, self.source, self.folder / "denied", review, self.owner, code=2)
+        self.assertIn("unsaved", result["error"])
+        self.assertEqual((self.source / "progress.txt").read_text(), "unsaved")
+        self.assertFalse((self.folder / "denied").exists())
+        (self.source / "calc.py").write_text("VALUE = 20\n")
+        self.command(self.sender_db, "checkpoint", self.task, "--include", "repro.dat",
+                     "--note", "Divergent", owner=self.owner)
+        self.assertEqual(self.review_local(self.sender_db, self.source)["adoption"]["state"], "divergent")
+        missing = dict(successor, version=1)
+        del missing["lineage"]
+        del missing["historical_verification"]
+        self.bundle.write_text(json.dumps(missing))
+        self.assertEqual(self.review_local(self.sender_db, self.source)["adoption"]["state"], "ancestry_unavailable")
+
+    def test_two_concurrent_successor_adoptions_have_one_winner(self):
+        self.successor()
+        review = self.review_local(self.sender_db, self.source)
+        destinations = [self.folder / "contender-one", self.folder / "contender-two"]
+        args = (
+            "import-handoff", self.bundle, "--repository", self.source,
+            "--adopt", review["adoption"]["local_checkpoint"], "--reviewed-sha256", review["payload_sha256"],
+        )
+
+        def contender(destination):
+            command = [sys.executable, "-m", "continuity", "--db", str(self.sender_db),
+                       *map(str, args), "--into", str(destination)]
+            return subprocess.run(command, capture_output=True, env=dict(os.environ, CONTINUITY_OWNER=self.owner))
+
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            results = list(pool.map(contender, destinations))
+        self.assertEqual(sorted(result.returncode for result in results), [0, 2])
+        self.assertEqual(sum(destination.exists() for destination in destinations), 1)
+
+    def test_adopted_reconciliation_records_source_checkpoint_as_parent(self):
+        _, _, successor = self.successor()
+        destination_clone = self.folder / "advanced-clone"
+        git(self.source, "clone", "-q", "--no-local", str(self.source), str(destination_clone))
+        (destination_clone / "separate.txt").write_text("advanced base\n")
+        git(destination_clone, "add", "separate.txt")
+        git(destination_clone, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Advance")
+        head = git(destination_clone, "rev-parse", "HEAD").decode().strip()
+        review = self.review_local(self.sender_db, destination_clone)
+        result = self.adopt(self.sender_db, destination_clone, self.folder / "reconciled", review, self.owner,
+                            extra=("--reconcile-at", head))
+        bundle = self.command(self.sender_db, "export-handoff", self.task, "--with-lineage")
+        self.assertNotEqual(result["digest"], result["source_sha256"])
+        self.assertEqual(bundle["lineage"][-1], {"id": successor["artifact"]["id"],
+                                                 "sha256": successor["artifact"]["sha256"]})
+        self.assertEqual((Path(result["workspace"]) / "separate.txt").read_text(), "advanced base\n")

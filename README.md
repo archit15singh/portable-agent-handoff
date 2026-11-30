@@ -55,3 +55,20 @@ continuity fetch-handoff CHECKPOINT --repository /path/to/clone --remote origin 
 ```
 
 Each checkpoint lives under `refs/portable-handoffs/`. Repeating publication with the same payload is safe. Save a new checkpoint before publishing revised evidence. Publication refuses to replace a checkpoint ID with different content. Fetch the saved code base through your ordinary Git workflow and use `inspect-handoff` before importing. Remote readers can retain any shared bundle.
+
+### Return a task to a database that already knows it
+
+Export the sending checkpoint with `--with-lineage`. On the receiving machine, review the bundle and its relationship to the current local task.
+
+```sh
+continuity --db receiver.sqlite inspect-handoff handoff.json --repository /path/to/clone --local-task --show-patch
+```
+
+When `adoption.state` is `successor` and `local_workspace_matches` is true, use the current local owner token and the checkpoint and digest shown during review.
+
+```sh
+continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/clone \
+  --into /path/to/new-worktree --adopt LOCAL_CHECKPOINT --reviewed-sha256 PAYLOAD_SHA256
+```
+
+The old worktree stays available, and adoption returns new local credentials. Each database manages its own ownership. If the branch advanced, you can combine adoption with a previewed `--reconcile-at` commit. The reconciled checkpoint keeps the incoming snapshot in its ancestry.

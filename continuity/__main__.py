@@ -47,11 +47,16 @@ def parser():
     preview.add_argument("--repository", required=True)
     preview.add_argument("--preview-reconcile", action="store_true", help="test application against the current HEAD")
     preview.add_argument("--show-patch", action="store_true", help="show the Git patch in the review output")
+    preview.add_argument("--local-task", action="store_true", help="compare the bundle with the local task database")
     receive = commands.add_parser("import-handoff", help="restore a portable checkpoint into a new worktree")
     receive.add_argument("bundle")
     receive.add_argument("--repository", required=True)
     receive.add_argument("--into", required=True)
     receive.add_argument("--reconcile-at", metavar="PREVIEWED_HEAD", help="apply against the explicit previewed HEAD")
+    receive.add_argument("--adopt", metavar="LOCAL_CHECKPOINT", help="adopt an incoming successor after review")
+    receive.add_argument("--reviewed-sha256", help="confirm the exact incoming bundle used in review")
+    receive.add_argument("--owner", default=os.environ.get("CONTINUITY_OWNER"),
+                         help="current local owner for adoption; prefer CONTINUITY_OWNER")
     send_handoff = commands.add_parser("publish-handoff", help="push an explicitly reviewed bundle to a Git remote")
     send_handoff.add_argument("bundle")
     send_handoff.add_argument("--reviewed-sha256", required=True)
@@ -106,11 +111,16 @@ def execute(args, store):
     if args.action == "list-handoffs":
         return list_handoffs(args.repository, args.remote), 0
     if args.action == "inspect-handoff":
-        return Handoff.read(args.bundle).inspect(args.repository, preview_reconcile=args.preview_reconcile,
-                                                show_patch=args.show_patch), 0
+        bundle = Handoff.read(args.bundle)
+        result = bundle.inspect(args.repository, preview_reconcile=args.preview_reconcile,
+                                show_patch=args.show_patch)
+        if args.local_task:
+            result["adoption"] = store.inspect_adoption(bundle)
+        return result, 0
     if args.action == "import-handoff":
         return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into,
-                                    reconcile_base=args.reconcile_at), 0
+                                    reconcile_base=args.reconcile_at, adopt=args.adopt,
+                                    reviewed_sha256=args.reviewed_sha256, owner_token=args.owner), 0
     if args.action == "start":
         return store.create(args.workspace, args.objective), 0
     task = args.task
@@ -168,8 +178,10 @@ def execute(args, store):
 def main():
     args = parser().parse_args()
     try:
-        stateless = {"inspect-handoff", "publish-handoff", "fetch-handoff", "list-handoffs"}
-        result, status = execute(args, None if args.action in stateless else Store(args.db))
+        stateless = args.action in {"publish-handoff", "fetch-handoff", "list-handoffs"} or (
+            args.action == "inspect-handoff" and not args.local_task
+        )
+        result, status = execute(args, None if stateless else Store(args.db))
     except (ContinuityError, OSError, ValueError, sqlite3.Error) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
