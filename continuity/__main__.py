@@ -31,6 +31,12 @@ def parser():
                                  help="prefer setting CONTINUITY_OWNER")
         return command
 
+    def runtime_options(command, *, required=False):
+        command.add_argument("--runtime", choices=("codex", "opencode"), required=required)
+        command.add_argument("--model")
+        command.add_argument("--timeout", type=int, default=180)
+        command.add_argument("--log")
+
     checkpoint = task_command("checkpoint", "capture a recoverable workspace revision")
     checkpoint.add_argument("--include", action="append", default=[], metavar="FILE")
     checkpoint.add_argument("--note", required=True)
@@ -57,12 +63,14 @@ def parser():
     receive.add_argument("--reviewed-sha256", help="confirm the exact incoming bundle used in review")
     receive.add_argument("--owner", default=os.environ.get("CONTINUITY_OWNER"),
                          help="current local owner for adoption; prefer CONTINUITY_OWNER")
+    runtime_options(receive)
     send_handoff = commands.add_parser("publish-handoff", help="push an explicitly reviewed bundle to a Git remote")
     send_handoff.add_argument("bundle")
     send_handoff.add_argument("--reviewed-sha256", required=True)
     fetch = commands.add_parser("fetch-handoff", help="download portable checkpoint JSON to stdout for review")
     fetch.add_argument("checkpoint")
     listing = commands.add_parser("list-handoffs", help="discover portable checkpoint refs on a remote")
+    listing.add_argument("--task", help="fetch bundle metadata and filter by task ID")
     for command in (send_handoff, fetch, listing):
         command.add_argument("--repository", required=True)
         command.add_argument("--remote", required=True)
@@ -71,10 +79,9 @@ def parser():
 
     handoff = task_command("continue", "restore a task in an isolated worktree and transfer ownership")
     handoff.add_argument("--into", required=True)
-    handoff.add_argument("--runtime", choices=("codex", "opencode"))
-    handoff.add_argument("--model")
-    handoff.add_argument("--timeout", type=int, default=180)
-    handoff.add_argument("--log")
+    runtime_options(handoff)
+    resume = task_command("resume-handoff", "launch an agent in the current verified task worktree")
+    runtime_options(resume, required=True)
 
     watcher = task_command("supervise", "replace a failed or timed-out worker from its last checkpoint")
     watcher.add_argument("--first", required=True, help="shell-quoted argv, executed without a shell")
@@ -103,13 +110,21 @@ def parser():
     return cli
 
 
+def launch_in_workspace(args, result, prepare):
+    try:
+        result["run"] = launch(args.runtime, prepare(), args.model, args.timeout, args.log)
+    except (ContinuityError, OSError, ValueError) as error:
+        result["run"] = {"exit_code": 2, "error": str(error)}
+    return result, result["run"]["exit_code"]
+
+
 def execute(args, store):
     if args.action == "publish-handoff":
         return publish_handoff(args.repository, args.remote, Handoff.read(args.bundle), args.reviewed_sha256), 0
     if args.action == "fetch-handoff":
         return fetch_handoff(args.repository, args.remote, args.checkpoint), 0
     if args.action == "list-handoffs":
-        return list_handoffs(args.repository, args.remote), 0
+        return list_handoffs(args.repository, args.remote, task=args.task), 0
     if args.action == "inspect-handoff":
         bundle = Handoff.read(args.bundle)
         result = bundle.inspect(args.repository, preview_reconcile=args.preview_reconcile,
@@ -118,9 +133,14 @@ def execute(args, store):
             result["adoption"] = store.inspect_adoption(bundle)
         return result, 0
     if args.action == "import-handoff":
-        return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into,
-                                    reconcile_base=args.reconcile_at, adopt=args.adopt,
-                                    reviewed_sha256=args.reviewed_sha256, owner_token=args.owner), 0
+        if args.runtime and args.reviewed_sha256 is None:
+            raise ContinuityError("Agent launch requires --reviewed-sha256 from the preview")
+        result = store.import_handoff(Handoff.read(args.bundle), args.repository, args.into,
+                                      reconcile_base=args.reconcile_at, adopt=args.adopt,
+                                      reviewed_sha256=args.reviewed_sha256, owner_token=args.owner)
+        if args.runtime and not result["already_imported"]:
+            return launch_in_workspace(args, result, lambda: store.launch_context(result["task"], result["token"]))
+        return result, 0
     if args.action == "start":
         return store.create(args.workspace, args.objective), 0
     task = args.task
@@ -155,12 +175,12 @@ def execute(args, store):
     if args.action == "continue":
         result = store.takeover(task, token, args.into)
         if args.runtime:
-            try:
-                result["run"] = launch(args.runtime, result, args.model, args.timeout, args.log)
-            except (ContinuityError, OSError, ValueError) as error:
-                # Still return the new owner credential after an adapter launch failure.
-                result["run"] = {"exit_code": 2, "error": str(error)}
-        return result, result.get("run", {}).get("exit_code", 0)
+            return launch_in_workspace(args, result, lambda: result)
+        return result, 0
+    if args.action == "resume-handoff":
+        result = store.launch_context(task, token)
+        prompt = result.pop("prompt")
+        return launch_in_workspace(args, result, lambda: {**result, "prompt": prompt})
     if args.action == "supervise":
         result = supervise(store, task, token, shlex.split(args.first), shlex.split(args.replacement),
                            args.into, args.timeout, args.recovery_timeout, args.logs)

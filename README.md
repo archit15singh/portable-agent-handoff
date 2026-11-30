@@ -72,3 +72,16 @@ continuity --db receiver.sqlite import-handoff handoff.json --repository /path/t
 ```
 
 The old worktree stays available, and adoption returns new local credentials. Each database manages its own ownership. If the branch advanced, you can combine adoption with a previewed `--reconcile-at` commit. The reconciled checkpoint keeps the incoming snapshot in its ancestry.
+
+### Launch from the worktree you just verified
+
+Use `list-handoffs --task TASK` with your repository and remote to find checkpoints for a known task. Fetch the selected checkpoint and inspect the bundle to review its notes, patch, and digest. Then add an agent to the import command.
+
+```sh
+continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/clone \
+  --into /path/to/agent-worktree --reviewed-sha256 PAYLOAD_SHA256 --runtime opencode
+```
+
+For a returning task, add `--adopt LOCAL_CHECKPOINT` and set the current local owner token. The agent starts in the imported worktree. A repeated import reports the existing arrival. If the runtime fails, retain the returned local credentials and use `continuity --db receiver.sqlite resume-handoff TASK --runtime opencode` with the current owner token. Review or checkpoint any files the first agent changed before trying again.
+
+See [the representative cross-host pilot](docs/next-verification.md) for the reproduction and grading procedure.

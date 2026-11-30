@@ -1,6 +1,6 @@
 [project]
 name = "portable-agent-handoff"
-version = "0.1.0"
+version = "0.2.0"
 description = "Git checkpoints for unfinished coding work"
 requires-python = ">=3.11"
 readme = "README.md"
