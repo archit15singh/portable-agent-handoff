@@ -1,87 +1,72 @@
-# Portable Agent Handoff
+# Checkpoint Ferry
 
-Carry unfinished Git work and its verification history from one coding workflow to another.
+Pick up unfinished Git work in another clone, with another coding agent, or on another machine. Checkpoint Ferry carries the actual changes, the files you select, a handoff note, and the checks you recorded. The recipient can inspect the bundle, restore it into a fresh worktree, and send the next checkpoint back under the same task ID.
 
-This repository starts from the runtime and test suite of [Worktree Ledger](https://github.com/archit15singh/worktree-ledger/tree/1cc0afb3ae793200242c878bb08de3001fd24cb9). The inherited CLI checkpoints work locally and can restore it in another worktree. This follow-up evaluates and builds transfer between independent clones.
+Use it when a branch and a chat summary would leave the next person rebuilding the working state.
 
-## Development
+## Install
 
-Use Python 3.11 or later and Git.
-
-```sh
-python -m pip install .
-continuity --help
-python -m unittest discover -s tests -v
-```
-
-The [delivery prompts](docs/delivery-prompts.md) define the end-to-end acceptance checks and merge loop.
-
-## Transfer a checkpoint between clones
-
-Use a separate receiver database and an unused worktree path. The receiver clone needs the saved base commit.
-
-1. On the sender, use `continuity --db sender.sqlite start /path/to/source --objective "Continue the change"`. Keep the returned owner token and recovery key private. Set `CONTINUITY_OWNER` to the token for the checkpoint command.
-2. Save selected work with `continuity --db sender.sqlite checkpoint TASK --include repro.dat --note "What remains"`. Repeat `--include` for each selected untracked file.
-3. Optionally record a check with `continuity --db sender.sqlite verify TASK --command 'python -m unittest'`. Export with `continuity --db sender.sqlite export-handoff TASK > handoff.json`.
-4. Review the notes and patch before sending the file. The patch is base64-encoded Git data under `artifact.git_binary_patch_base64`. It can contain source code and data from changed tracked files. The export carries sender-reported verification, without local ownership or recovery credentials.
-   Add `--include-check-commands` to opt in to the actual verification arguments. Review the arguments and any paths before sharing.
-5. On the receiver, run `continuity inspect-handoff handoff.json --repository /path/to/receiver-clone`. Restore with `continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/receiver-clone --into /path/to/new-worktree`. Save the new token and recovery key privately before continuing.
-
-Use `export-handoff TASK --with-lineage` to include checkpoint ancestry and historical verification in a v3 bundle. The default export still supports earlier receivers. When starting a new checkpoint for a repeated handoff, choose the lineage format before publishing its immutable ref.
-
-Import restores the saved commit into a fresh, detached worktree and checks the result against the original fingerprint. It leaves the clone's current branch in place. Imported test results are historical assertions from the sender. Verify locally with the new owner token when current evidence is required.
-
-### Restore after the receiver branch moved
-
-The preview shows the saved base, the receiver's current HEAD, and overlapping paths. Exact import still restores the saved revision. To check whether the unfinished work can apply to the receiver's HEAD, run:
+Requires Python 3.11+ and Git. Use an active virtual environment.
 
 ```sh
-continuity inspect-handoff handoff.json --repository /path/to/receiver-clone --preview-reconcile
+python -m pip install 'git+https://github.com/archit15singh/checkpoint-ferry.git'
+checkpoint-ferry --help
 ```
 
-If the result is `clean`, pass the reported `destination_base` to `import-handoff --reconcile-at HEAD_FROM_PREVIEW`. If the branch has moved again, preview again. Conflicts are reported without modifying the clone or creating the requested worktree. A clean reconciliation creates a new checkpoint fingerprint. The sender's receipts retain the original fingerprint and the recipient can run fresh checks.
+Install Codex CLI or OpenCode on the receiving machine if you want Checkpoint Ferry to launch it. The `continuity` command also works with existing scripts.
 
-### Share a reviewed bundle through Git
+## Try a handoff locally
 
-Use a named remote that supports custom refs. Git transport shares the whole bundle, including its patch. Read the notes and decode and review the patch before publishing. The publication check also scans changed file contents and metadata for common credential patterns. Review is still necessary because the scanner covers a limited set of patterns.
+This creates two disposable Git clones with separate databases. It saves one tracked edit and one selected untracked file, then restores both in a new worktree.
 
 ```sh
-continuity inspect-handoff handoff.json --repository /path/to/source --show-patch
-continuity publish-handoff handoff.json --repository /path/to/source --remote origin \
-  --reviewed-sha256 PAYLOAD_SHA256_FROM_INSPECTION
+demo=$(mktemp -d)
+git init -q -b main "$demo/source"
+printf 'draft\n' > "$demo/source/change.txt"
+git -C "$demo/source" add change.txt
+git -C "$demo/source" -c user.name=Demo -c user.email=demo@example.invalid commit -qm 'Add draft'
+git clone -q "$demo/source" "$demo/receiver"
 
-continuity list-handoffs --repository /path/to/clone --remote origin
-continuity fetch-handoff CHECKPOINT --repository /path/to/clone --remote origin > handoff.json
+printf 'ready\n' > "$demo/source/change.txt"
+printf 'Review the draft wording.\n' > "$demo/source/notes.txt"
+
+json_field() {
+  python -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+started=$(checkpoint-ferry --db "$demo/sender.sqlite" start "$demo/source" --objective 'Finish the draft')
+task=$(printf '%s' "$started" | json_field task)
+owner=$(printf '%s' "$started" | json_field token)
+unset started
+
+CONTINUITY_OWNER="$owner" checkpoint-ferry --db "$demo/sender.sqlite" checkpoint "$task" \
+  --include notes.txt --note 'Review notes.txt before polishing change.txt.'
+CONTINUITY_OWNER="$owner" checkpoint-ferry --db "$demo/sender.sqlite" verify "$task" \
+  --command 'grep -Fx ready change.txt'
+unset owner
+
+checkpoint-ferry --db "$demo/sender.sqlite" export-handoff "$task" --with-lineage > "$demo/handoff.json"
+checkpoint-ferry inspect-handoff "$demo/handoff.json" --repository "$demo/receiver" --show-patch
+checkpoint-ferry --db "$demo/receiver.sqlite" import-handoff "$demo/handoff.json" \
+  --repository "$demo/receiver" --into "$demo/restored"
+
+cat "$demo/restored/change.txt" "$demo/restored/notes.txt"
 ```
 
-Each checkpoint lives under `refs/portable-handoffs/`. Repeating publication with the same payload is safe. Save a new checkpoint before publishing revised evidence. Publication refuses to replace a checkpoint ID with different content. Fetch the saved code base through your ordinary Git workflow and use `inspect-handoff` before importing. Remote readers can retain any shared bundle.
+The last command prints `ready` and `Review the draft wording.` Keep the returned owner token and recovery key private when continuing a real task.
 
-### Return a task to a database that already knows it
+## Use it on a project
 
-Export the sending checkpoint with `--with-lineage`. On the receiving machine, review the bundle and its relationship to the current local task.
+- **Launch an agent.** Review the patch and the `payload_sha256` printed by `inspect-handoff`. Add `--reviewed-sha256 <digest> --runtime opencode` to `import-handoff`, or select `codex`. The agent starts in the worktree that was just restored and checked. Use `resume-handoff TASK --runtime opencode` with the local owner token to retry a failed launch.
+- **Send the task back.** Save a new checkpoint and export with `--with-lineage`. The recipient runs `inspect-handoff --local-task` with their database. When it shows a successor and the local workspace matches, the recipient uses their local owner token with `import-handoff --adopt <local-checkpoint> --reviewed-sha256 <digest>`. The old worktree remains available.
+- **Handle a branch that moved.** Exact import uses the saved base commit. Run `inspect-handoff --preview-reconcile` to try the patch against the receiver's current HEAD. After a clean preview, pass that commit to `import-handoff --reconcile-at <commit>`. Sender checks stay attached to their original snapshot.
+- **Share through Git.** A named remote with custom-ref support can carry the bundle. Use `publish-handoff` with the reviewed digest, `list-handoffs --task TASK` to find it, and `fetch-handoff` to download it. Review the code and notes before publishing. Anyone with access to that remote can retain the bundle.
 
-```sh
-continuity --db receiver.sqlite inspect-handoff handoff.json --repository /path/to/clone --local-task --show-patch
-```
+The receiving clone needs the saved Git base. Checkpoints capture working file contents and selected untracked files. Raw agent transcripts and local credentials stay outside the bundle. A sender's check receipt is historical evidence. Run `verify` on the receiving snapshot when you need a fresh result.
 
-When `adoption.state` is `successor` and `local_workspace_matches` is true, use the current local owner token and the checkpoint and digest shown during review.
+## Evidence and development
 
-```sh
-continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/clone \
-  --into /path/to/new-worktree --adopt LOCAL_CHECKPOINT --reviewed-sha256 PAYLOAD_SHA256
-```
+A live pilot carried a failing Click reproduction from Codex on macOS to OpenCode on GitHub-hosted Linux. The receiver restored the exact checkpoint and completed the fix in one worktree. An independent grader checked the result. [Pilot and reproduction](docs/next-verification.md)
 
-The old worktree stays available, and adoption returns new local credentials. Each database manages its own ownership. If the branch advanced, you can combine adoption with a previewed `--reconcile-at` commit. The reconciled checkpoint keeps the incoming snapshot in its ancestry.
+Checkpoint Ferry grew out of the Worktree Ledger research prototype. [Worktree Ledger](https://github.com/archit15singh/worktree-ledger)
 
-### Launch from the worktree you just verified
-
-Use `list-handoffs --task TASK` with your repository and remote to find checkpoints for a known task. Fetch the selected checkpoint and inspect the bundle to review its notes, patch, and digest. Then add an agent to the import command.
-
-```sh
-continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/clone \
-  --into /path/to/agent-worktree --reviewed-sha256 PAYLOAD_SHA256 --runtime opencode
-```
-
-For a returning task, add `--adopt LOCAL_CHECKPOINT` and set the current local owner token. The agent starts in the imported worktree. A repeated import reports the existing arrival. If the runtime fails, retain the returned local credentials and use `continuity --db receiver.sqlite resume-handoff TASK --runtime opencode` with the current owner token. Review or checkpoint any files the first agent changed before trying again.
-
-See [the representative cross-host pilot](docs/next-verification.md) for the reproduction and grading procedure.
+Run `python -m unittest discover -s tests -v` from a checkout. [Roadmap](docs/roadmap.md)

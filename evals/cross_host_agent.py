@@ -56,7 +56,7 @@ def trial(folder, model):
     git(clone, "init", "-q")
     git(clone, "fetch", "--quiet", "--depth=1", "https://github.com/pallets/click.git", BASE)
     git(clone, "checkout", "--quiet", "--detach", "FETCH_HEAD")
-    git(clone, "remote", "add", "handoffs", "https://github.com/archit15singh/portable-agent-handoff.git")
+    git(clone, "remote", "add", "handoffs", "https://github.com/archit15singh/checkpoint-ferry.git")
     record = fetch_handoff(clone, "handoffs", CHECKPOINT)
     handoff = Handoff.from_record(record)
     review = handoff.inspect(clone)

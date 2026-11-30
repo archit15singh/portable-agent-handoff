@@ -1,15 +1,16 @@
 [project]
 name = "portable-agent-handoff"
 version = "0.2.0"
-description = "Git checkpoints for unfinished coding work"
+description = "Checkpoint Ferry carries unfinished Git work between agents and machines"
 requires-python = ">=3.11"
 readme = "README.md"
 
 [project.urls]
-Repository = "https://github.com/archit15singh/portable-agent-handoff"
-Issues = "https://github.com/archit15singh/portable-agent-handoff/issues"
+Repository = "https://github.com/archit15singh/checkpoint-ferry"
+Issues = "https://github.com/archit15singh/checkpoint-ferry/issues"
 
 [project.scripts]
+checkpoint-ferry = "continuity.__main__:main"
 continuity = "continuity.__main__:main"
 
 [build-system]

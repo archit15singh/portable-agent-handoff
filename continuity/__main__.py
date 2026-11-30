@@ -1,8 +1,9 @@
-"""Command-line interface for local coding-task continuity."""
+"""Carry unfinished Git work between agents and machines."""
 
 import argparse
 import json
 import os
+from pathlib import Path
 import shlex
 import sqlite3
 import sys
@@ -15,8 +16,8 @@ from .transport import fetch_handoff, list_handoffs, publish_handoff
 from .workspace import ContinuityError
 
 
-def parser():
-    cli = argparse.ArgumentParser(prog="python -m continuity", description=__doc__)
+def parser(prog="python -m continuity"):
+    cli = argparse.ArgumentParser(prog=prog, description=__doc__)
     cli.add_argument("--db", default=os.environ.get("CONTINUITY_DB", ".continuity/tasks.sqlite"))
     commands = cli.add_subparsers(dest="action", required=True)
     start = commands.add_parser("start", help="create a task rooted at an existing Git worktree")
@@ -196,7 +197,9 @@ def execute(args, store):
 
 
 def main():
-    args = parser().parse_args()
+    executable = Path(sys.argv[0]).stem
+    prog = executable if executable in {"checkpoint-ferry", "continuity"} else "python -m continuity"
+    args = parser(prog).parse_args()
     try:
         stateless = args.action in {"publish-handoff", "fetch-handoff", "list-handoffs"} or (
             args.action == "inspect-handoff" and not args.local_task

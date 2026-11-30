@@ -1,4 +1,4 @@
-# Portable Agent Handoff roadmap
+# Checkpoint Ferry roadmap
 
 Planning snapshot at `2c54c25`, 2026-11-30. The proposed next release serves developers who pass the same unfinished task between agents or machines more than once.
 
