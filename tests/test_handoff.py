@@ -7,8 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from continuity.workspace import fingerprint, git
+from continuity.handoff import Handoff
+from continuity.transport import publish_handoff
+
+from continuity.workspace import ContinuityError, fingerprint, git
 
 
 class PortableHandoffTests(unittest.TestCase):
@@ -180,3 +184,72 @@ class PortableHandoffTests(unittest.TestCase):
         self.advance("independent.txt", "second\n")
         self.assertIn("HEAD moved", self.reconcile_at(old, code=2)["error"])
         self.assertFalse(self.into.exists())
+
+    def connect_remote(self):
+        self.remote = self.folder / "remote.git"
+        git(self.folder, "init", "--bare", "-q", str(self.remote))
+        for repository in (self.source, self.clone):
+            git(repository, "remote", "add", "handoffs", str(self.remote))
+
+    def remote_command(self, command, *args, repository=None, code=0):
+        return self.command(self.receiver_db, command, *args, "--repository", repository or self.source,
+                            "--remote", "handoffs", code=code)
+
+    def reviewed_digest(self):
+        return self.command(self.receiver_db, "inspect-handoff", self.bundle, "--repository",
+                            self.source)["payload_sha256"]
+
+    def test_publish_discover_fetch_and_import_from_independent_clone(self):
+        self.connect_remote()
+        checkpoint = self.record["artifact"]["id"]
+        self.assertIn("Reviewed SHA", self.remote_command("publish-handoff", self.bundle, "--reviewed-sha256",
+                                                          "0" * 64, code=2)["error"])
+        self.assertEqual(self.remote_command("list-handoffs"), [])
+        reviewed = self.reviewed_digest()
+        first = self.remote_command("publish-handoff", self.bundle, "--reviewed-sha256", reviewed)
+        self.assertFalse(first["already_present"])
+        self.assertTrue(self.remote_command("publish-handoff", self.bundle,
+                                            "--reviewed-sha256", reviewed)["already_present"])
+        self.assertEqual(self.remote_command("list-handoffs", repository=self.clone),
+                         [{"checkpoint": checkpoint, "object_id": first["object_id"]}])
+        fetched = self.remote_command("fetch-handoff", checkpoint, repository=self.clone)
+        self.assertEqual(fetched, self.record)
+        self.bundle.write_text(json.dumps(fetched))
+        self.receive()
+        self.assertEqual((self.into / "repro.dat").read_bytes(), b"\0\x81synthetic data\r\n")
+        self.record["context"]["note"] = "Changed after publication"
+        self.bundle.write_text(json.dumps(self.record))
+        conflict = self.remote_command("publish-handoff", self.bundle, "--reviewed-sha256",
+                                       self.reviewed_digest(), code=2)
+        self.assertIn("another handoff", conflict["error"])
+
+    def test_publication_refuses_a_credential_pattern_inside_binary_content(self):
+        self.connect_remote()
+        marker = b"gh" + b"p_" + b"a" * 36
+        (self.source / "repro.dat").write_bytes(b"\0\x81" + marker)
+        self.command(self.sender_db, "checkpoint", self.task, "--include", "repro.dat", "--note",
+                     "Check binary file", owner=self.owner)
+        self.record = self.command(self.sender_db, "export-handoff", self.task)
+        self.bundle.write_text(json.dumps(self.record))
+        self.assertNotIn(marker.decode(), self.bundle.read_text())
+        denied = self.remote_command("publish-handoff", self.bundle, "--reviewed-sha256",
+                                     self.reviewed_digest(), code=2)
+        self.assertIn("credential pattern", denied["error"])
+        self.assertEqual(self.remote_command("list-handoffs"), [])
+
+    def test_publish_converges_when_git_push_loses_its_acknowledgment(self):
+        self.connect_remote()
+        handoff = Handoff.read(self.bundle)
+
+        def after_push(directory, *args, **kwargs):
+            result = git(directory, *args, **kwargs)
+            if args[0] == "push":
+                raise ContinuityError("Synthetic disconnect after update")
+            return result
+
+        with patch("continuity.transport.git", side_effect=after_push):
+            first = publish_handoff(self.source, "handoffs", handoff, handoff.payload_digest)
+        self.assertFalse(first["already_present"])
+        retry = publish_handoff(self.source, "handoffs", handoff, handoff.payload_digest)
+        self.assertTrue(retry["already_present"])
+        self.assertEqual(retry["object_id"], first["object_id"])

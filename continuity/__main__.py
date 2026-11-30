@@ -11,6 +11,7 @@ from .handoff import Handoff, encoded
 from .publish import publish, settle
 from .runner import launch, supervise, verify
 from .store import Store
+from .transport import fetch_handoff, list_handoffs, publish_handoff
 from .workspace import ContinuityError
 
 
@@ -47,6 +48,15 @@ def parser():
     receive.add_argument("--repository", required=True)
     receive.add_argument("--into", required=True)
     receive.add_argument("--reconcile-at", metavar="PREVIEWED_HEAD", help="apply against the explicit previewed HEAD")
+    send_handoff = commands.add_parser("publish-handoff", help="push an explicitly reviewed bundle to a Git remote")
+    send_handoff.add_argument("bundle")
+    send_handoff.add_argument("--reviewed-sha256", required=True)
+    fetch = commands.add_parser("fetch-handoff", help="download portable checkpoint JSON to stdout for review")
+    fetch.add_argument("checkpoint")
+    listing = commands.add_parser("list-handoffs", help="discover portable checkpoint refs on a remote")
+    for command in (send_handoff, fetch, listing):
+        command.add_argument("--repository", required=True)
+        command.add_argument("--remote", required=True)
     examine = task_command("inspect", "compare a workspace with its checkpoint", owner=False)
     examine.add_argument("--workspace")
 
@@ -85,6 +95,12 @@ def parser():
 
 
 def execute(args, store):
+    if args.action == "publish-handoff":
+        return publish_handoff(args.repository, args.remote, Handoff.read(args.bundle), args.reviewed_sha256), 0
+    if args.action == "fetch-handoff":
+        return fetch_handoff(args.repository, args.remote, args.checkpoint), 0
+    if args.action == "list-handoffs":
+        return list_handoffs(args.repository, args.remote), 0
     if args.action == "inspect-handoff":
         return Handoff.read(args.bundle).inspect(args.repository, preview_reconcile=args.preview_reconcile), 0
     if args.action == "import-handoff":
@@ -144,11 +160,12 @@ def execute(args, store):
 def main():
     args = parser().parse_args()
     try:
-        result, status = execute(args, None if args.action == "inspect-handoff" else Store(args.db))
+        stateless = {"inspect-handoff", "publish-handoff", "fetch-handoff", "list-handoffs"}
+        result, status = execute(args, None if args.action in stateless else Store(args.db))
     except (ContinuityError, OSError, ValueError, sqlite3.Error) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
-    if args.action == "export-handoff":
+    if args.action in {"export-handoff", "fetch-handoff"}:
         print(encoded(result).decode())
     else:
         print(json.dumps(result, indent=2))

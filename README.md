@@ -36,3 +36,18 @@ continuity inspect-handoff handoff.json --repository /path/to/receiver-clone --p
 ```
 
 If the result is `clean`, pass the reported `destination_base` to `import-handoff --reconcile-at HEAD_FROM_PREVIEW`. If the branch has moved again, preview again. Conflicts are reported without modifying the clone or creating the requested worktree. A clean reconciliation creates a new checkpoint fingerprint. The sender's receipts retain the original fingerprint and the recipient can run fresh checks.
+
+### Share a reviewed bundle through Git
+
+Use a named remote that supports custom refs. Git transport shares the whole bundle, including its patch. Read the notes and decode and review the patch before publishing. The publication check also scans changed file contents and metadata for common credential patterns. Review is still necessary because the scanner covers a limited set of patterns.
+
+```sh
+continuity inspect-handoff handoff.json --repository /path/to/source
+continuity publish-handoff handoff.json --repository /path/to/source --remote origin \
+  --reviewed-sha256 PAYLOAD_SHA256_FROM_INSPECTION
+
+continuity list-handoffs --repository /path/to/clone --remote origin
+continuity fetch-handoff CHECKPOINT --repository /path/to/clone --remote origin > handoff.json
+```
+
+Each checkpoint lives under `refs/portable-handoffs/`. Repeating publication with the same payload is safe. Publication refuses to replace a checkpoint ID with different content. Fetch the saved code base through your ordinary Git workflow and use `inspect-handoff` before importing. Remote readers can retain any shared bundle.
