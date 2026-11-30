@@ -1,6 +1,7 @@
 """Validate and restore portable checkpoints from reviewed local files."""
 
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -54,6 +55,20 @@ def safe_path(value):
             or "\\" in value or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value)):
         raise ContinuityError("Handoff contains an unsupported path")
     return value
+
+
+@contextmanager
+def staging_index(repository, base):
+    with tempfile.TemporaryDirectory(prefix="continuity-handoff-index-") as directory:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
+        git(repository, "read-tree", base, env=env)
+        yield env
+
+
+def changed_paths(repository, base, target=None, env=None):
+    args = (base, target) if target else ("--cached", base)
+    changed = git(repository, "diff", "--name-only", "-z", "--no-renames", *args, "--", env=env)
+    return [os.fsdecode(path) for path in changed.split(b"\0") if path]
 
 
 @dataclass(frozen=True)
@@ -134,19 +149,16 @@ class Handoff:
             raise ContinuityError("Handoff exceeds the 16 MiB size limit")
         return cls.from_record(record)
 
-    def inspect(self, repository):
+    def inspect(self, repository, *, preview_reconcile=False):
         repository = root(repository)
         base = self.artifact["base"]
         resolved = git(repository, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
         if base != resolved:
             raise ContinuityError("Handoff base must identify an exact commit")
-        with tempfile.TemporaryDirectory(prefix="continuity-handoff-index-") as directory:
-            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
-            git(repository, "read-tree", base, env=env)
+        with staging_index(repository, base) as env:
             if self.patch:
                 git(repository, "apply", "--cached", "--whitespace=nowarn", "-", data=self.patch, env=env)
-            changed = git(repository, "diff", "--cached", "--name-only", "-z", "--no-renames", base, "--", env=env)
-            paths = [safe_path(os.fsdecode(path)) for path in changed.split(b"\0") if path]
+            paths = [safe_path(path) for path in changed_paths(repository, base, env=env)]
             required = self.artifact["selected_untracked"]
             if paths or required:
                 rows = git(repository, "ls-files", "--stage", "-z", "--", *sorted(set(paths + required)), env=env)
@@ -160,10 +172,31 @@ class Handoff:
                     raise ContinuityError("Handoff patch is missing a selected file")
             if index_patch(repository, base, env) != self.patch:
                 raise ContinuityError("Handoff patch does not match the canonical Git snapshot")
-        return {
-            "repository": str(repository), "destination_base": git(repository, "rev-parse", "HEAD").decode().strip(),
+        destination = git(repository, "rev-parse", "HEAD").decode().strip()
+        intervening = set(changed_paths(repository, base, destination)) if destination != base else set()
+        result = {
+            "repository": str(repository), "destination_base": destination, "drifted": destination != base,
+            "overlapping_paths": sorted(intervening.intersection(paths)),
             "saved_base": base, "paths": paths, "payload_sha256": self.payload_digest,
             "artifact": {key: value for key, value in self.artifact.items() if key != "git_binary_patch_base64"},
             "objective": self.record["objective"], "context": self.record["context"],
             "verification": self.record["verification"], "verification_source": "sender_reported",
         }
+        if preview_reconcile:
+            result["reconciliation"], _ = self.reconcile(repository, destination)
+        return result
+
+    def reconcile(self, repository, destination):
+        if destination == self.artifact["base"]:
+            return {"state": "exact", "snapshot_sha256": self.artifact["sha256"]}, self.patch
+        with staging_index(repository, destination) as env:
+            if self.patch:
+                try:
+                    git(repository, "apply", "--cached", "--3way", "--whitespace=nowarn", "-",
+                        data=self.patch, env=env)
+                except ContinuityError:
+                    unmerged = git(repository, "ls-files", "--unmerged", "-z", env=env)
+                    conflicts = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in unmerged.split(b"\0") if entry}
+                    return {"state": "conflict" if conflicts else "blocked", "conflict_paths": sorted(conflicts)}, None
+            patch = index_patch(repository, destination, env)
+        return {"state": "clean", "snapshot_sha256": fingerprint(destination, patch)}, patch
