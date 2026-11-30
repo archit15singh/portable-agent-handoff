@@ -415,3 +415,60 @@ class PortableHandoffTests(unittest.TestCase):
         self.assertEqual(bundle["lineage"][-1], {"id": successor["artifact"]["id"],
                                                  "sha256": successor["artifact"]["sha256"]})
         self.assertEqual((Path(result["workspace"]) / "separate.txt").read_text(), "advanced base\n")
+
+    def test_guided_import_launches_once_in_its_verified_worktree_and_can_resume(self):
+        bin_directory = self.folder / "bin"
+        bin_directory.mkdir()
+        witness = self.folder / "launches.txt"
+        failure = self.folder / "runtime-fails"
+        failure.touch()
+        shell = bin_directory / "codex"
+        shell.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert 'CONTINUITY_OWNER' not in os.environ\n"
+            "assert 'CONTINUITY_RECOVERY_KEY' not in os.environ\n"
+            "assert Path.cwd() == Path(os.environ['PWD'])\n"
+            "assert (Path.cwd() / 'calc.py').read_text() == 'VALUE = 3\\n'\n"
+            f"with Path({str(witness)!r}).open('a') as out: out.write(str(Path.cwd()) + '\\n')\n"
+            f"sys.exit(7 if Path({str(failure)!r}).exists() else 0)\n"
+        )
+        shell.chmod(0o755)
+        base = ("--db", str(self.receiver_db), "import-handoff", str(self.bundle),
+                "--repository", str(self.clone), "--into", str(self.into), "--runtime", "codex")
+        env = dict(os.environ, PATH=f"{bin_directory}{os.pathsep}{os.environ['PATH']}",
+                   CONTINUITY_OWNER="dummy-local-owner", CONTINUITY_RECOVERY_KEY="dummy-recovery")
+        cli = [sys.executable, "-m", "continuity"]
+        blocked = subprocess.run([*cli, *base], env=env, capture_output=True)
+        self.assertEqual(blocked.returncode, 2)
+        self.assertFalse(self.into.exists())
+        review = self.reviewed_digest()
+        args = [*cli, *base, "--reviewed-sha256", review]
+        attempted = subprocess.run(args, env=env, capture_output=True)
+        self.assertEqual(attempted.returncode, 7, attempted.stderr or attempted.stdout)
+        first = json.loads(attempted.stdout)
+        self.assertEqual(first["workspace"], str(self.into.resolve()))
+        duplicate = subprocess.run(args, env=env, capture_output=True, check=True)
+        self.assertTrue(json.loads(duplicate.stdout)["already_imported"])
+        self.assertEqual(witness.read_text().splitlines(), [str(self.into.resolve())])
+        failure.unlink()
+        env["CONTINUITY_OWNER"] = first["token"]
+        retry = [*cli, "--db", str(self.receiver_db), "resume-handoff", self.task, "--runtime", "codex"]
+        completed = subprocess.run(retry, env=env, capture_output=True, check=True)
+        self.assertEqual(json.loads(completed.stdout)["workspace"], first["workspace"])
+        self.assertEqual(witness.read_text().splitlines(), [str(self.into.resolve())] * 2)
+        (self.into / "calc.py").write_text("VALUE = 99\n")
+        dirty = subprocess.run(retry, env=env, capture_output=True)
+        self.assertEqual(dirty.returncode, 2)
+        self.assertIn(b"differs from the checkpoint", dirty.stderr)
+        worktrees = git(self.clone, "worktree", "list", "--porcelain")
+        self.assertEqual(sum(line.startswith(b"worktree ") for line in worktrees.splitlines()), 2)
+
+    def test_discover_remote_checkpoints_by_task(self):
+        self.connect_remote()
+        self.remote_command("publish-handoff", self.bundle, "--reviewed-sha256", self.reviewed_digest())
+        found = self.remote_command("list-handoffs", "--task", self.task, repository=self.clone)
+        self.assertEqual(found[0]["task"], self.task)
+        self.assertEqual(found[0]["checkpoint"], self.record["artifact"]["id"])
+        self.assertEqual(found[0]["objective"], "Continue fixture")
+        self.assertEqual(self.remote_command("list-handoffs", "--task", "0" * 32, repository=self.clone), [])

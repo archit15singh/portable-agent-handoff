@@ -62,11 +62,25 @@ def publish_handoff(repository, remote, handoff, reviewed_sha256):
             "payload_sha256": handoff.payload_digest}
 
 
-def list_handoffs(repository, remote):
+def list_handoffs(repository, remote, *, task=None):
     repository = root(repository)
     remote = selected_remote(repository, remote)
     refs = advertised(repository, remote, f"{NAMESPACE}*")
-    return [{"checkpoint": ref.removeprefix(NAMESPACE), "object_id": oid} for ref, oid in sorted(refs.items())]
+    if task is None:
+        return [{"checkpoint": ref.removeprefix(NAMESPACE), "object_id": oid} for ref, oid in sorted(refs.items())]
+    hexadecimal(task, (32,))
+    candidates = sorted(refs)
+    matches = []
+    for offset in range(0, len(candidates), 64):
+        batch = candidates[offset:offset + 64]
+        git(repository, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, *batch)
+        for ref in batch:
+            checkpoint = ref.removeprefix(NAMESPACE)
+            handoff = read_remote_handoff(repository, refs[ref], checkpoint)
+            if handoff.record["task"] == task:
+                matches.append({"checkpoint": checkpoint, "object_id": refs[ref], "task": task,
+                                "base": handoff.artifact["base"], "objective": handoff.record["objective"]})
+    return matches
 
 
 def fetch_handoff(repository, remote, checkpoint):
@@ -77,6 +91,10 @@ def fetch_handoff(repository, remote, checkpoint):
     if oid is None:
         raise ContinuityError("Remote handoff checkpoint was not found")
     git(repository, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, ref)
+    return read_remote_handoff(repository, oid, checkpoint).record
+
+
+def read_remote_handoff(repository, oid, checkpoint):
     kind = git(repository, "cat-file", "-t", oid).strip()
     size = int(git(repository, "cat-file", "-s", oid))
     if kind != b"blob" or size > MAX_BYTES:
@@ -84,4 +102,4 @@ def fetch_handoff(repository, remote, checkpoint):
     handoff = Handoff.decode(git(repository, "cat-file", "blob", oid))
     if handoff.artifact["id"] != checkpoint:
         raise ContinuityError("Remote ref does not match the handoff checkpoint ID")
-    return handoff.record
+    return handoff
