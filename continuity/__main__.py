@@ -7,6 +7,7 @@ import shlex
 import sqlite3
 import sys
 
+from .handoff import Handoff, encoded
 from .publish import publish, settle
 from .runner import launch, supervise, verify
 from .store import Store
@@ -36,6 +37,14 @@ def parser():
         checkpoint.add_argument(f"--{option}", action="append", default=[])
     manifest = task_command("manifest", "export a versioned task description", owner=False)
     manifest.add_argument("--with-patch", action="store_true", help="include workspace contents")
+    task_command("export-handoff", "write portable checkpoint JSON to stdout for review", owner=False)
+    preview = commands.add_parser("inspect-handoff", help="validate a portable checkpoint and preview its contents")
+    preview.add_argument("bundle")
+    preview.add_argument("--repository", required=True)
+    receive = commands.add_parser("import-handoff", help="restore a portable checkpoint into a new worktree")
+    receive.add_argument("bundle")
+    receive.add_argument("--repository", required=True)
+    receive.add_argument("--into", required=True)
     examine = task_command("inspect", "compare a workspace with its checkpoint", owner=False)
     examine.add_argument("--workspace")
 
@@ -74,6 +83,10 @@ def parser():
 
 
 def execute(args, store):
+    if args.action == "inspect-handoff":
+        return Handoff.read(args.bundle).inspect(args.repository), 0
+    if args.action == "import-handoff":
+        return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into), 0
     if args.action == "start":
         return store.create(args.workspace, args.objective), 0
     task = args.task
@@ -81,6 +94,8 @@ def execute(args, store):
         return store.inspect(task, args.workspace), 0
     if args.action == "manifest":
         return store.manifest(task, with_patch=args.with_patch), 0
+    if args.action == "export-handoff":
+        return Handoff.export(store.manifest(task, with_patch=True)).record, 0
     if args.action == "operations":
         with store.connection() as conn:
             store.task(conn, task)
@@ -126,11 +141,14 @@ def execute(args, store):
 def main():
     args = parser().parse_args()
     try:
-        result, status = execute(args, Store(args.db))
+        result, status = execute(args, None if args.action == "inspect-handoff" else Store(args.db))
     except (ContinuityError, OSError, ValueError, sqlite3.Error) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
-    print(json.dumps(result, indent=2))
+    if args.action == "export-handoff":
+        print(encoded(result).decode())
+    else:
+        print(json.dumps(result, indent=2))
     return status if status >= 0 else 128 - status
 
 

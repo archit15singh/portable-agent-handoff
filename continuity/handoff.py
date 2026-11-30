@@ -1,0 +1,169 @@
+"""Validate and restore portable checkpoints from reviewed local files."""
+
+import base64
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from .workspace import ContinuityError, fingerprint, git, index_patch, root
+
+
+FORMAT = "portable-agent-handoff"
+MAX_BYTES = 16 * 1024 * 1024
+CONTEXT_LISTS = ("constraints", "decisions", "next_actions", "acceptance")
+
+
+def encoded(record):
+    return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ContinuityError("Duplicate field in handoff")
+        result[key] = value
+    return result
+
+
+def object_fields(record, keys):
+    if not isinstance(record, dict) or record.keys() != set(keys):
+        raise ContinuityError("Unexpected handoff fields")
+    return record
+
+
+def hexadecimal(value, lengths):
+    if not isinstance(value, str) or len(value) not in lengths or re.fullmatch(r"[0-9a-f]+", value) is None:
+        raise ContinuityError("Invalid handoff identifier or checksum")
+    return value
+
+
+def strings(value):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ContinuityError("Expected a list of strings in handoff")
+    return value
+
+
+def safe_path(value):
+    components = value.split("/")
+    if (any(part.lower() in {"", ".", "..", ".git"} for part in components)
+            or "\\" in value or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value)):
+        raise ContinuityError("Handoff contains an unsupported path")
+    return value
+
+
+@dataclass(frozen=True)
+class Handoff:
+    record: dict
+    patch: bytes
+
+    @property
+    def artifact(self):
+        return self.record["artifact"]
+
+    @property
+    def payload_digest(self):
+        return hashlib.sha256(encoded(self.record)).hexdigest()
+
+    @classmethod
+    def from_record(cls, record):
+        object_fields(record, ("format", "version", "task", "objective", "context", "artifact", "verification"))
+        if record["format"] != FORMAT or type(record["version"]) is not int or record["version"] != 1:
+            raise ContinuityError("Unsupported handoff format or version")
+        hexadecimal(record["task"], (32,))
+        artifact = object_fields(record["artifact"], ("id", "base", "sha256", "selected_untracked",
+                                                      "git_binary_patch_base64"))
+        hexadecimal(artifact["id"], (32,))
+        base = hexadecimal(artifact["base"], (40, 64))
+        digest = hexadecimal(artifact["sha256"], (64,))
+        includes = [safe_path(item) for item in strings(artifact["selected_untracked"])]
+        if sorted(set(includes)) != includes:
+            raise ContinuityError("Selected paths must be sorted and unique")
+        context = object_fields(record["context"], ("note", *CONTEXT_LISTS))
+        if not all(isinstance(value, str) and "\0" not in value for value in (context["note"], record["objective"])):
+            raise ContinuityError("Missing or invalid handoff notes")
+        for key in CONTEXT_LISTS:
+            strings(context[key])
+        try:
+            patch = base64.b64decode(artifact["git_binary_patch_base64"], validate=True)
+        except (TypeError, ValueError) as error:
+            raise ContinuityError("Invalid handoff patch encoding") from error
+        if fingerprint(base, patch) != digest:
+            raise ContinuityError("Handoff snapshot checksum is invalid")
+        if not isinstance(record["verification"], list):
+            raise ContinuityError("Invalid verification receipts")
+        for receipt in record["verification"]:
+            object_fields(receipt, ("id", "snapshot_sha256", "exit", "log_sha256", "environment"))
+            hexadecimal(receipt["id"], (32,))
+            hexadecimal(receipt["log_sha256"], (64,))
+            if receipt["snapshot_sha256"] != digest or type(receipt["exit"]) is not int:
+                raise ContinuityError("Verification receipt does not match the snapshot")
+            environment = object_fields(receipt["environment"], ("os", "architecture", "runner_python", "git"))
+            if not all(isinstance(value, str) for value in environment.values()):
+                raise ContinuityError("Invalid verification environment")
+        return cls(record, patch)
+
+    @classmethod
+    def read(cls, path):
+        with open(path, "rb") as source:
+            data = source.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ContinuityError("Handoff exceeds the 16 MiB size limit")
+        try:
+            return cls.from_record(json.loads(data, object_pairs_hook=unique_pairs))
+        except (ValueError, RecursionError) as error:
+            raise ContinuityError("Invalid handoff JSON") from error
+
+    @classmethod
+    def export(cls, manifest):
+        keys = ("task", "objective", "context", "artifact", "verification")
+        record = {key: manifest[key] for key in keys}
+        record.update(format=FORMAT, version=1)
+        record["context"] = {"note": record["context"]["note"], **{
+            key: record["context"].get(key, []) for key in CONTEXT_LISTS
+        }}
+        digest = record["artifact"]["sha256"]
+        record["verification"] = [
+            receipt for receipt in record["verification"] if receipt["snapshot_sha256"] == digest
+        ]
+        if len(encoded(record)) > MAX_BYTES:
+            raise ContinuityError("Handoff exceeds the 16 MiB size limit")
+        return cls.from_record(record)
+
+    def inspect(self, repository):
+        repository = root(repository)
+        base = self.artifact["base"]
+        resolved = git(repository, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
+        if base != resolved:
+            raise ContinuityError("Handoff base must identify an exact commit")
+        with tempfile.TemporaryDirectory(prefix="continuity-handoff-index-") as directory:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
+            git(repository, "read-tree", base, env=env)
+            if self.patch:
+                git(repository, "apply", "--cached", "--whitespace=nowarn", "-", data=self.patch, env=env)
+            changed = git(repository, "diff", "--cached", "--name-only", "-z", "--no-renames", base, "--", env=env)
+            paths = [safe_path(os.fsdecode(path)) for path in changed.split(b"\0") if path]
+            required = self.artifact["selected_untracked"]
+            if paths or required:
+                rows = git(repository, "ls-files", "--stage", "-z", "--", *sorted(set(paths + required)), env=env)
+                files = {}
+                for row in filter(None, rows.split(b"\0")):
+                    header, path = row.split(b"\t", 1)
+                    files[os.fsdecode(path)] = header.split()[0]
+                if any(mode not in {b"100644", b"100755"} for mode in files.values()):
+                    raise ContinuityError("Handoffs support regular files and executable files")
+                if not set(required) <= files.keys():
+                    raise ContinuityError("Handoff patch is missing a selected file")
+            if index_patch(repository, base, env) != self.patch:
+                raise ContinuityError("Handoff patch does not match the canonical Git snapshot")
+        return {
+            "repository": str(repository), "destination_base": git(repository, "rev-parse", "HEAD").decode().strip(),
+            "saved_base": base, "paths": paths, "payload_sha256": self.payload_digest,
+            "artifact": {key: value for key, value in self.artifact.items() if key != "git_binary_patch_base64"},
+            "objective": self.record["objective"], "context": self.record["context"],
+            "verification": self.record["verification"], "verification_source": "sender_reported",
+        }

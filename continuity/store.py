@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS operation (
     id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES task(id), endpoint TEXT NOT NULL,
     payload TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT
 );
+CREATE TABLE IF NOT EXISTS handoff_import (
+    task TEXT PRIMARY KEY REFERENCES task(id), payload_sha256 TEXT NOT NULL,
+    destination TEXT NOT NULL, receipts TEXT NOT NULL
+);
 """
 
 
@@ -137,6 +141,61 @@ class Store:
             snapshot = self.latest(conn, owner)
             return self._manifest(conn, owner, snapshot, with_patch=with_patch)
 
+    def import_handoff(self, handoff, repository, destination):
+        artifact = handoff.artifact
+        task_id = handoff.record["task"]
+        destination = Path(destination).resolve()
+        created = None
+        try:
+            with self.connection(write=True) as conn:
+                existing = conn.execute(
+                    "SELECT * FROM handoff_import WHERE task = ?", (task_id,)
+                ).fetchone()
+                if existing is not None:
+                    if (existing["payload_sha256"], existing["destination"]) != (
+                        handoff.payload_digest, str(destination)
+                    ):
+                        raise ContinuityError("Task already imported with a different payload or destination")
+                    current = self.task(conn, task_id)
+                    return {
+                        "task": task_id, "checkpoint": current["checkpoint"],
+                        "workspace": current["workspace"], "already_imported": True,
+                    }
+                if conn.execute("SELECT 1 FROM task WHERE id = ?", (task_id,)).fetchone() is not None:
+                    raise ContinuityError("A local task has the same ID; use an independent database")
+                handoff.inspect(repository)
+                if destination.exists():
+                    raise ContinuityError("Import requires a fresh destination path")
+                selected = artifact["selected_untracked"]
+                created = restore(repository, destination, artifact["base"], handoff.patch)
+                if fingerprint(*capture(created, selected)) != artifact["sha256"]:
+                    raise ContinuityError("Restored workspace differs from the saved checkpoint")
+                token, recovery = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+                conn.execute(
+                    "INSERT INTO task VALUES (?, ?, ?, 1, ?, ?, NULL)",
+                    (task_id, handoff.record["objective"], str(created), token_hash(token), token_hash(recovery)),
+                )
+                context = dict(handoff.record["context"])
+                note = context.pop("note")
+                conn.execute(
+                    "INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (artifact["id"], task_id, artifact["base"], handoff.patch,
+                     artifact["sha256"], json.dumps(selected), note, json.dumps(context)),
+                )
+                conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (artifact["id"], task_id))
+                conn.execute(
+                    "INSERT INTO handoff_import VALUES (?, ?, ?, ?)",
+                    (task_id, handoff.payload_digest, str(destination), json.dumps(handoff.record["verification"])),
+                )
+        except BaseException:
+            if created is not None:
+                git(repository, "worktree", "remove", "--force", str(created))
+            raise
+        return {
+            "task": task_id, "checkpoint": artifact["id"], "digest": artifact["sha256"],
+            "workspace": str(created), "token": token, "recovery_key": recovery, "already_imported": False,
+        }
+
     @staticmethod
     def _manifest(conn, owner, snapshot, *, with_patch=False):
         evidence = conn.execute(
@@ -174,6 +233,9 @@ class Store:
                    JOIN checkpoint c ON c.id=e.checkpoint WHERE e.task=? ORDER BY e.rowid""",
                 (task,),
             ).fetchall()
+            imported = conn.execute(
+                "SELECT receipts FROM handoff_import WHERE task = ?", (task,)
+            ).fetchone()
         path = Path(workspace or owner["workspace"]).resolve()
         includes = json.loads(snapshot["includes"])
         missing = [entry for entry in includes if not os.path.lexists(path / entry)]
@@ -187,6 +249,7 @@ class Store:
             "verification": [{"id": row["id"], "passed": row["exit_code"] == 0,
                               "environment": json.loads(row["environment"]),
                               "matches": row["digest"] == digest and not missing} for row in records],
+            **({"sender_reported_verification": json.loads(imported["receipts"])} if imported else {}),
         }
 
     def _takeover(self, task, destination, *, token=None, recovery=None, replacement_token=None,
