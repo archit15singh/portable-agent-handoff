@@ -9,7 +9,8 @@ This repository starts from the runtime and test suite of [Worktree Ledger](http
 Use Python 3.11 or later and Git.
 
 ```sh
-python -m continuity --help
+python -m pip install .
+continuity --help
 python -m unittest discover -s tests -v
 ```
 
@@ -23,6 +24,7 @@ Use a separate receiver database and an unused worktree path. The receiver clone
 2. Save selected work with `continuity --db sender.sqlite checkpoint TASK --include repro.dat --note "What remains"`. Repeat `--include` for each selected untracked file.
 3. Optionally record a check with `continuity --db sender.sqlite verify TASK --command 'python -m unittest'`. Export with `continuity --db sender.sqlite export-handoff TASK > handoff.json`.
 4. Review the notes and patch before sending the file. The patch is base64-encoded Git data under `artifact.git_binary_patch_base64`. It can contain source code and data from changed tracked files. The export carries sender-reported verification, without local ownership or recovery credentials.
+   Add `--include-check-commands` to opt in to the actual verification arguments. Review the arguments and any paths before sharing.
 5. On the receiver, run `continuity inspect-handoff handoff.json --repository /path/to/receiver-clone`. Restore with `continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/receiver-clone --into /path/to/new-worktree`. Save the new token and recovery key privately before continuing.
 
 Import restores the saved commit into a fresh, detached worktree and checks the result against the original fingerprint. It leaves the clone's current branch in place. Imported test results are historical assertions from the sender. Verify locally with the new owner token when current evidence is required.
@@ -42,7 +44,7 @@ If the result is `clean`, pass the reported `destination_base` to `import-handof
 Use a named remote that supports custom refs. Git transport shares the whole bundle, including its patch. Read the notes and decode and review the patch before publishing. The publication check also scans changed file contents and metadata for common credential patterns. Review is still necessary because the scanner covers a limited set of patterns.
 
 ```sh
-continuity inspect-handoff handoff.json --repository /path/to/source
+continuity inspect-handoff handoff.json --repository /path/to/source --show-patch
 continuity publish-handoff handoff.json --repository /path/to/source --remote origin \
   --reviewed-sha256 PAYLOAD_SHA256_FROM_INSPECTION
 
@@ -50,4 +52,4 @@ continuity list-handoffs --repository /path/to/clone --remote origin
 continuity fetch-handoff CHECKPOINT --repository /path/to/clone --remote origin > handoff.json
 ```
 
-Each checkpoint lives under `refs/portable-handoffs/`. Repeating publication with the same payload is safe. Publication refuses to replace a checkpoint ID with different content. Fetch the saved code base through your ordinary Git workflow and use `inspect-handoff` before importing. Remote readers can retain any shared bundle.
+Each checkpoint lives under `refs/portable-handoffs/`. Repeating publication with the same payload is safe. Save a new checkpoint before publishing revised evidence. Publication refuses to replace a checkpoint ID with different content. Fetch the saved code base through your ordinary Git workflow and use `inspect-handoff` before importing. Remote readers can retain any shared bundle.

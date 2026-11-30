@@ -38,11 +38,14 @@ def parser():
         checkpoint.add_argument(f"--{option}", action="append", default=[])
     manifest = task_command("manifest", "export a versioned task description", owner=False)
     manifest.add_argument("--with-patch", action="store_true", help="include workspace contents")
-    task_command("export-handoff", "write portable checkpoint JSON to stdout for review", owner=False)
+    export = task_command("export-handoff", "write portable checkpoint JSON to stdout for review", owner=False)
+    export.add_argument("--include-check-commands", action="store_true",
+                        help="include verification argv; review for credentials before sharing")
     preview = commands.add_parser("inspect-handoff", help="validate a portable checkpoint and preview its contents")
     preview.add_argument("bundle")
     preview.add_argument("--repository", required=True)
     preview.add_argument("--preview-reconcile", action="store_true", help="test application against the current HEAD")
+    preview.add_argument("--show-patch", action="store_true", help="show the Git patch in the review output")
     receive = commands.add_parser("import-handoff", help="restore a portable checkpoint into a new worktree")
     receive.add_argument("bundle")
     receive.add_argument("--repository", required=True)
@@ -102,7 +105,8 @@ def execute(args, store):
     if args.action == "list-handoffs":
         return list_handoffs(args.repository, args.remote), 0
     if args.action == "inspect-handoff":
-        return Handoff.read(args.bundle).inspect(args.repository, preview_reconcile=args.preview_reconcile), 0
+        return Handoff.read(args.bundle).inspect(args.repository, preview_reconcile=args.preview_reconcile,
+                                                show_patch=args.show_patch), 0
     if args.action == "import-handoff":
         return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into,
                                     reconcile_base=args.reconcile_at), 0
@@ -114,7 +118,8 @@ def execute(args, store):
     if args.action == "manifest":
         return store.manifest(task, with_patch=args.with_patch), 0
     if args.action == "export-handoff":
-        return Handoff.export(store.manifest(task, with_patch=True)).record, 0
+        manifest = store.manifest(task, with_patch=True, with_check_commands=args.include_check_commands)
+        return Handoff.export(manifest, with_check_commands=args.include_check_commands).record, 0
     if args.action == "operations":
         with store.connection() as conn:
             store.task(conn, task)
