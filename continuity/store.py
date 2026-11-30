@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import uuid
 
+from .lineage import relationship
 from .workspace import ContinuityError, capture, fingerprint, git, restore, root
 
 
@@ -39,6 +40,10 @@ CREATE TABLE IF NOT EXISTS handoff_import (
 );
 CREATE TABLE IF NOT EXISTS checkpoint_lineage (
     checkpoint TEXT PRIMARY KEY REFERENCES checkpoint(id), ancestors TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handoff_arrival (
+    task TEXT NOT NULL REFERENCES task(id), payload_sha256 TEXT NOT NULL,
+    destination TEXT NOT NULL, PRIMARY KEY (task, payload_sha256)
 );
 CREATE TABLE IF NOT EXISTS received_verification (
     task TEXT NOT NULL REFERENCES task(id), checkpoint TEXT NOT NULL, id TEXT NOT NULL,
@@ -207,31 +212,91 @@ class Store:
                 )
             return result
 
-    def import_handoff(self, handoff, repository, destination, *, reconcile_base=None):
+    def inspect_adoption(self, handoff):
+        with self.connection() as conn:
+            task = conn.execute("SELECT * FROM task WHERE id = ?", (handoff.record["task"],)).fetchone()
+            if task is None:
+                return {"state": "new"}
+            result, _ = self.adoption_state(conn, task, handoff)
+            return result
+
+    def adoption_state(self, conn, task, handoff):
+        if not task["checkpoint"]:
+            return {"state": "ancestry_unavailable", "local_checkpoint": None}, None
+        local = self.latest(conn, task)
+        local_path = self.ancestors(conn, local["id"]) + [{"id": local["id"], "sha256": local["digest"]}]
+        artifact = handoff.artifact
+        incoming = handoff.record.get("lineage", []) + [{"id": artifact["id"], "sha256": artifact["sha256"]}]
+        state, lineage = relationship(local_path, incoming, has_ancestry="lineage" in handoff.record)
+        result = {"state": state, "local_checkpoint": local["id"]}
+        if state == "successor":
+            result["local_workspace_matches"] = self.workspace_matches(task, local)
+        return result, lineage
+
+    def workspace_matches(self, task, checkpoint):
+        workspace = Path(task["workspace"])
+        includes = json.loads(checkpoint["includes"])
+        try:
+            if fingerprint(*capture(workspace, includes)) != checkpoint["digest"]:
+                return False
+            untracked = git(workspace, "ls-files", "--others", "--exclude-standard", "-z")
+        except (ContinuityError, OSError):
+            return False
+        database = {self.path, *(Path(str(self.path) + suffix) for suffix in ("-journal", "-wal", "-shm"))}
+        return all(os.fsdecode(path) in includes or workspace / os.fsdecode(path) in database
+                   for path in untracked.split(b"\0") if path)
+
+    @staticmethod
+    def arrival(conn, task_id, payload_key):
+        row = conn.execute(
+            """SELECT destination FROM handoff_arrival WHERE task = ? AND payload_sha256 = ?
+               UNION ALL
+               SELECT destination FROM handoff_import WHERE task = ? AND payload_sha256 = ? LIMIT 1""",
+            (task_id, payload_key, task_id, payload_key),
+        ).fetchone()
+        return row["destination"] if row else None
+
+    def import_handoff(self, handoff, repository, destination, *, reconcile_base=None,
+                       adopt=None, reviewed_sha256=None, owner_token=None):
         artifact = handoff.artifact
         task_id = handoff.record["task"]
+        repository = root(repository)
         destination = Path(destination).resolve()
         payload_key = handoff.payload_digest
         if reconcile_base:
             payload_key = hashlib.sha256(f"{payload_key}:{reconcile_base}".encode()).hexdigest()
+        if (adopt is not None or reviewed_sha256 is not None) and reviewed_sha256 != handoff.payload_digest:
+            raise ContinuityError("Reviewed SHA-256 does not match this handoff")
         created = None
         try:
             with self.connection(write=True) as conn:
-                existing = conn.execute(
-                    "SELECT * FROM handoff_import WHERE task = ?", (task_id,)
-                ).fetchone()
-                if existing is not None:
-                    if (existing["payload_sha256"], existing["destination"]) != (
-                        payload_key, str(destination)
-                    ):
-                        raise ContinuityError("Task already imported with a different payload or destination")
-                    current = self.task(conn, task_id)
+                current = conn.execute("SELECT * FROM task WHERE id = ?", (task_id,)).fetchone()
+                previous_destination = self.arrival(conn, task_id, payload_key)
+                if previous_destination is not None:
+                    if previous_destination != str(destination):
+                        raise ContinuityError("This handoff was already imported to a different destination")
                     return {
                         "task": task_id, "checkpoint": current["checkpoint"],
                         "workspace": current["workspace"], "already_imported": True,
                     }
-                if conn.execute("SELECT 1 FROM task WHERE id = ?", (task_id,)).fetchone() is not None:
-                    raise ContinuityError("A local task has the same ID; use an independent database")
+
+                ancestors = list(handoff.record.get("lineage", ()))
+                if current is not None:
+                    if adopt is None:
+                        raise ContinuityError("Existing task requires explicit adoption of a reviewed successor")
+                    if current["checkpoint"] != adopt:
+                        raise ContinuityError("Local checkpoint moved since review; inspect the handoff again")
+                    if not owner_token:
+                        raise ContinuityError("Set CONTINUITY_OWNER to adopt into this existing task")
+                    self.task(conn, task_id, owner_token)
+                    status, ancestors = self.adoption_state(conn, current, handoff)
+                    if status["state"] != "successor":
+                        raise ContinuityError(f"Cannot adopt handoff with state: {status['state']}")
+                    if not status["local_workspace_matches"]:
+                        raise ContinuityError("Local workspace has unsaved or unavailable work; preserve it before adoption")
+                elif adopt is not None:
+                    raise ContinuityError("Cannot adopt into an unknown local task; import the first checkpoint")
+
                 inspected = handoff.inspect(repository)
                 if destination.exists():
                     raise ContinuityError("Import requires a fresh destination path")
@@ -249,30 +314,39 @@ class Store:
                         paths = ", ".join(reconciliation["conflict_paths"])
                         raise ContinuityError(f"Reconciliation {reconciliation['state']}" + (f": {paths}" if paths else ""))
                     base, digest, checkpoint_id = reconcile_base, reconciliation["snapshot_sha256"], new_id()
+                    ancestors.append({"id": artifact["id"], "sha256": artifact["sha256"]})
                 created = restore(repository, destination, base, patch)
                 if fingerprint(*capture(created, selected)) != digest:
                     raise ContinuityError("Restored workspace differs from the saved checkpoint")
+                if current is not None and not self.workspace_matches(current, self.latest(conn, current)):
+                    raise ContinuityError("Local workspace changed during restore; inspect the handoff again")
                 token, recovery = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-                conn.execute(
-                    "INSERT INTO task VALUES (?, ?, ?, 1, ?, ?, NULL)",
-                    (task_id, handoff.record["objective"], str(created), token_hash(token), token_hash(recovery)),
-                )
+                if current is None:
+                    conn.execute(
+                        "INSERT INTO task VALUES (?, ?, ?, 1, ?, ?, NULL)",
+                        (task_id, handoff.record["objective"], str(created), token_hash(token), token_hash(recovery)),
+                    )
                 context = dict(handoff.record["context"])
                 note = context.pop("note")
                 conn.execute(
                     "INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (checkpoint_id, task_id, base, patch, digest, json.dumps(selected), note, json.dumps(context)),
                 )
-                ancestors = list(handoff.record.get("lineage", ()))
-                if reconcile_base:
-                    ancestors.append({"id": artifact["id"], "sha256": artifact["sha256"]})
                 self.save_lineage(conn, checkpoint_id, ancestors)
                 self.save_received_verification(conn, task_id, handoff)
-                conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint_id, task_id))
-                conn.execute(
-                    "INSERT INTO handoff_import VALUES (?, ?, ?, ?)",
-                    (task_id, payload_key, str(destination), json.dumps(handoff.record["verification"])),
-                )
+                if current is None:
+                    conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint_id, task_id))
+                    conn.execute(
+                        "INSERT INTO handoff_import VALUES (?, ?, ?, ?)",
+                        (task_id, payload_key, str(destination), json.dumps(handoff.record["verification"])),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE task SET checkpoint = ?, workspace = ?, owner_hash = ?, recovery_hash = ?,
+                           generation = generation + 1 WHERE id = ?""",
+                        (checkpoint_id, str(created), token_hash(token), token_hash(recovery), task_id),
+                    )
+                conn.execute("INSERT INTO handoff_arrival VALUES (?, ?, ?)", (task_id, payload_key, str(destination)))
         except BaseException:
             if created is not None:
                 git(repository, "worktree", "remove", "--force", str(created))
@@ -321,6 +395,7 @@ class Store:
                    JOIN checkpoint c ON c.id=e.checkpoint WHERE e.task=? ORDER BY e.rowid""",
                 (task,),
             ).fetchall()
+            history = self.history(conn, task, snapshot, self.ancestors(conn, snapshot["id"]))
             imported = conn.execute(
                 "SELECT receipts FROM handoff_import WHERE task = ?", (task,)
             ).fetchone()
@@ -337,6 +412,7 @@ class Store:
             "verification": [{"id": row["id"], "passed": row["exit_code"] == 0,
                               "environment": json.loads(row["environment"]),
                               "matches": row["digest"] == digest and not missing} for row in records],
+            **({"historical_verification": history} if history else {}),
             **({"sender_reported_verification": json.loads(imported["receipts"])} if imported else {}),
         }
 
