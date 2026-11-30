@@ -16,6 +16,11 @@ from .workspace import ContinuityError, fingerprint, git, index_patch, root
 FORMAT = "portable-agent-handoff"
 MAX_BYTES = 16 * 1024 * 1024
 CONTEXT_LISTS = ("constraints", "decisions", "next_actions", "acceptance")
+SECRET_MARKER = re.compile(
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[a-zA-Z0-9]{30,}|"
+    rb"github_pat_[a-zA-Z0-9_]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    rb"xox[baprs]-[a-zA-Z0-9-]{10,}|sk-(?:proj-)?[a-zA-Z0-9_-]{24,}"
+)
 
 
 def encoded(record):
@@ -69,6 +74,30 @@ def changed_paths(repository, base, target=None, env=None):
     args = (base, target) if target else ("--cached", base)
     changed = git(repository, "diff", "--name-only", "-z", "--no-renames", *args, "--", env=env)
     return [os.fsdecode(path) for path in changed.split(b"\0") if path]
+
+
+def screen(data):
+    if SECRET_MARKER.search(data):
+        raise ContinuityError("Handoff contains text matching a credential pattern")
+
+
+def screen_files(repository, base, paths, index, env):
+    if not paths:
+        return
+    for path in paths:
+        filename = path.rsplit("/", 1)[-1].lower()
+        if filename == ".env" or (filename.startswith(".env.") and filename not in {".env.example", ".env.sample"}):
+            raise ContinuityError("A changed path is reserved for local credentials")
+    before = git(repository, "ls-tree", "-r", "-z", base, "--", *paths, env=env)
+    objects = {entry.split(b"\t", 1)[0].split()[2] for entry in before.split(b"\0") if entry}
+    objects.update(index[path] for path in paths if path in index)
+    remaining = 4 * MAX_BYTES
+    for oid in sorted(objects):
+        size = int(git(repository, "cat-file", "-s", oid, env=env))
+        if size > min(MAX_BYTES, remaining):
+            raise ContinuityError("Changed file contents exceed the publication inspection limit")
+        screen(git(repository, "cat-file", "blob", oid, env=env))
+        remaining -= size
 
 
 @dataclass(frozen=True)
@@ -126,6 +155,10 @@ class Handoff:
     def read(cls, path):
         with open(path, "rb") as source:
             data = source.read(MAX_BYTES + 1)
+        return cls.decode(data)
+
+    @classmethod
+    def decode(cls, data):
         if len(data) > MAX_BYTES:
             raise ContinuityError("Handoff exceeds the 16 MiB size limit")
         try:
@@ -149,7 +182,7 @@ class Handoff:
             raise ContinuityError("Handoff exceeds the 16 MiB size limit")
         return cls.from_record(record)
 
-    def inspect(self, repository, *, preview_reconcile=False):
+    def inspect(self, repository, *, preview_reconcile=False, publication=False):
         repository = root(repository)
         base = self.artifact["base"]
         resolved = git(repository, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
@@ -160,18 +193,25 @@ class Handoff:
                 git(repository, "apply", "--cached", "--whitespace=nowarn", "-", data=self.patch, env=env)
             paths = [safe_path(path) for path in changed_paths(repository, base, env=env)]
             required = self.artifact["selected_untracked"]
+            blobs = {}
             if paths or required:
                 rows = git(repository, "ls-files", "--stage", "-z", "--", *sorted(set(paths + required)), env=env)
                 files = {}
                 for row in filter(None, rows.split(b"\0")):
                     header, path = row.split(b"\t", 1)
-                    files[os.fsdecode(path)] = header.split()[0]
+                    mode, oid, _ = header.split()
+                    files[os.fsdecode(path)] = mode
+                    blobs[os.fsdecode(path)] = oid
                 if any(mode not in {b"100644", b"100755"} for mode in files.values()):
                     raise ContinuityError("Handoffs support regular files and executable files")
                 if not set(required) <= files.keys():
                     raise ContinuityError("Handoff patch is missing a selected file")
             if index_patch(repository, base, env) != self.patch:
                 raise ContinuityError("Handoff patch does not match the canonical Git snapshot")
+            if publication:
+                screen(encoded(self.record))
+                screen(self.patch)
+                screen_files(repository, base, paths, blobs, env)
         destination = git(repository, "rev-parse", "HEAD").decode().strip()
         intervening = set(changed_paths(repository, base, destination)) if destination != base else set()
         result = {
