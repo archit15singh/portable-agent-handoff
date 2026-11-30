@@ -41,6 +41,7 @@ def parser():
     export = task_command("export-handoff", "write portable checkpoint JSON to stdout for review", owner=False)
     export.add_argument("--include-check-commands", action="store_true",
                         help="include verification argv; review for credentials before sharing")
+    export.add_argument("--with-lineage", action="store_true", help="include checkpoint ancestry in a v3 bundle")
     preview = commands.add_parser("inspect-handoff", help="validate a portable checkpoint and preview its contents")
     preview.add_argument("bundle")
     preview.add_argument("--repository", required=True)
@@ -118,8 +119,10 @@ def execute(args, store):
     if args.action == "manifest":
         return store.manifest(task, with_patch=args.with_patch), 0
     if args.action == "export-handoff":
-        manifest = store.manifest(task, with_patch=True, with_check_commands=args.include_check_commands)
-        return Handoff.export(manifest, with_check_commands=args.include_check_commands).record, 0
+        manifest = store.manifest(task, with_patch=True, with_check_commands=args.include_check_commands,
+                                  with_lineage=args.with_lineage)
+        return Handoff.export(manifest, with_check_commands=args.include_check_commands,
+                              with_lineage=args.with_lineage).record, 0
     if args.action == "operations":
         with store.connection() as conn:
             store.task(conn, task)

@@ -1,0 +1,31 @@
+# Portable Agent Handoff roadmap
+
+Planning snapshot at `2c54c25`, 2026-11-30. The proposed next release serves developers who pass the same unfinished task between agents or machines more than once.
+
+## What the current evidence supports
+
+The first release restores a reviewed checkpoint in an independent clone, previews drift, and shares a bundle through Git refs. Two live Codex → OpenCode runs passed the same synthetic case. A separate hosted Linux receiver verified a Mac-published checkpoint. The manual Git baseline recovered the selected files in all three fixtures, so a product advantage in hands-on effort and repeated use is still an open question. [Verification](verification.md) · [Baseline](transfer-pilot.md)
+
+A disposable two-clone trial reproduced the next product gap. The sender created a task, the receiver imported it, made another checkpoint, and exported it under the same task ID. The bundle carried no parent checkpoint identity. The original sender rejected the return with `A local task has the same ID; use an independent database`. A receiver that already imported a task also rejects a different payload under that task ID. [Import implementation](../continuity/store.py) · [Bundle implementation](../continuity/handoff.py)
+
+## Ranked opportunities
+
+| Rank | Build | Why it belongs here | Release evidence |
+| --- | --- | --- | --- |
+| 1 | **Repeated handoffs and checkpoint ancestry** | A task currently moves once into each database. Returning it to an existing task breaks a normal workflow. | One task makes an A → B → A → B trip through two established databases. B can save more than once before returning it. Replays cause no duplicate restore. Older, divergent, or unverifiable history produces a specific result. |
+| 2 | **Guided save, receive, and launch** | The README workflow makes an operator copy task IDs, bundle digests, tokens, and workspace paths. Import followed by agent launch currently restores two worktrees. | A first-time operator picks a checkpoint by task, reviews it, and launches from one verified worktree. Recipients can recover from a failed launch. The preview and explicit sharing step remain visible. |
+| 3 | **A representative cross-host pilot and installable release** | Existing trials establish feasibility. A real task and an operator comparison will determine what helps more than Git plus a note. | An agent on the second host receives and completes the same transferred task. An out-of-workspace grader passes. Operators record elapsed time, active time, retries, and manual interventions on paired tasks. |
+| 4 | **Team trust and publication policy** | The review digest identifies bytes. A repo ref alone gives the receiver no author identity or policy attestation. The current scanner covers a limited set of credential patterns. | On a pilot repo, a receiver can identify a trusted sender and detect a tampered or wrong-repo bundle. Sharing policy and scanner decisions are visible in the review step. Gate this on people sharing across accounts. |
+| 5 | **Recovery when the original Git base disappears** | Exact and reconciled restore require the saved base. A shallow clone or rewritten branch may lack it. | Diagnose shallow or unavailable bases and show an actionable fetch or recovery path. Pilot an explicitly shared base ref only if original commits regularly go missing. |
+| 6 | **Local autosave with one agent adapter** | Frequent manual saves may become the main burden once repeated handoffs work. First measure missed saves and work lost since the last checkpoint. | An opt-in hook saves a recoverable local checkpoint after a turn. It survives a controlled agent exit and keeps the existing review step for any remote sharing. |
+| 7 | **Semantic search, agent graphs, and orchestration** | These features need real checkpoint history and a demonstrated discovery or coordination problem. | Promote semantic search when keyword and task filters leave prior decisions hard to find. Promote multi-writer orchestration only when a pilot requires simultaneous writers and supplies a cooperating authority. |
+
+## Next release in three pull requests
+
+1. **Record ancestry while preserving current imports.** Add checkpoint parents in the local store and a new opt-in bundle version for lineage. Keep v1 and v2 readable. An older bundle can start a task in a fresh database. For an existing task, an update needs a verifiable ancestry path. Test schema migration against an existing database and a lineage that spans multiple saves.
+2. **Adopt a successor into an existing task.** Preview incoming checkpoints as already applied, successor, older, divergent, or ancestry unavailable. Adopt a verified successor explicitly into a fresh worktree, then advance the local task and rotate its local credential after successful restore. Compare against the observed local checkpoint before changing it. Treat a newer or dirty local workspace as work to preserve. A rejected import keeps the current checkpoint and files. Preserve historical receipt fingerprints and receipt source through every hop. Run model-free A → B → A → B, retry, concurrent adoption, dirty-workspace, and reconciliation cases. A checkpoint ref transports data. Local adoption authority lives in the receiving database.
+3. **Offer one guided receiving path and run the pilot.** Reuse the existing preview, restore, and launch logic so an explicitly selected agent starts in the worktree that was verified. Keep the current scripted commands. Add a README walkthrough, a clean-install smoke test, and one real cross-host completion using agents and a public task with an independent behavioral check. Once that is reproducible, tag an installable release and compare the workflow against the manual baseline with a few operators. Report failures and timing separately from restore integrity.
+
+## Decision after the pilot
+
+Track successful round trips, stale evidence correctly flagged, and hands-on steps relative to manual Git plus notes. If the main cost is command assembly, improve the guided workflow. If people routinely lose edits between checkpoints, move autosave up. If teams hesitate to send real work to a remote, move trust and sharing controls up. If a fresh clone frequently lacks the base, prioritize base recovery. Use the observed failures to choose the next release.

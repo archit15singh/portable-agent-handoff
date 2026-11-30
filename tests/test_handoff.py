@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -270,3 +271,35 @@ class PortableHandoffTests(unittest.TestCase):
         stored = self.command(self.receiver_db, "inspect", self.task)
         self.assertEqual(stored["verification"], [])
         self.assertEqual(stored["sender_reported_verification"], expanded["verification"])
+
+    def test_lineage_starts_at_the_saved_head_of_a_legacy_database(self):
+        with sqlite3.connect(self.sender_db) as connection:
+            connection.execute("DROP TABLE checkpoint_lineage")
+        anchor = self.record["artifact"]
+        checkpoint_one = self.command(self.sender_db, "checkpoint", self.task, "--include", "repro.dat",
+                                      "--note", "Migration checkpoint", owner=self.owner)
+        self.command(self.sender_db, "checkpoint", self.task, "--include", "repro.dat",
+                     "--note", "Second checkpoint", owner=self.owner)
+        bundle = self.command(self.sender_db, "export-handoff", self.task, "--with-lineage")
+        self.assertEqual(bundle["version"], 3)
+        self.assertEqual(bundle["lineage"], [{"id": anchor["id"], "sha256": anchor["sha256"]},
+                                            {"id": checkpoint_one["checkpoint"], "sha256": checkpoint_one["digest"]}])
+        self.bundle.write_text(json.dumps(bundle))
+        received = self.receive()
+        next_bundle = self.command(self.receiver_db, "export-handoff", self.task, "--with-lineage")
+        self.assertEqual(next_bundle["lineage"], bundle["lineage"])
+        self.assertEqual(next_bundle["historical_verification"], bundle["historical_verification"])
+        self.assertEqual(bundle["historical_verification"][0]["checkpoint"], anchor["id"])
+        self.assertEqual(received["checkpoint"], next_bundle["artifact"]["id"])
+        self.assertEqual(self.command(self.sender_db, "export-handoff", self.task)["version"], 1)
+
+    def test_lineage_rejects_cycles_and_duplicate_ids(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                node = {"id": "7" * 32 if duplicate else self.record["artifact"]["id"],
+                        "sha256": self.record["artifact"]["sha256"]}
+                record = {**self.record, "version": 3, "lineage": [node, node] if duplicate else [node],
+                          "historical_verification": []}
+                self.bundle.write_text(json.dumps(record))
+                self.assertIn("repeated checkpoint", self.receive(code=2)["error"])
+                self.assertFalse(self.into.exists())

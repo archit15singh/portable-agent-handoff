@@ -54,6 +54,24 @@ def strings(value):
     return value
 
 
+def validate_receipt(receipt, digest, version):
+    keys = ("id", "snapshot_sha256", "exit", "log_sha256", "environment")
+    has_argv = isinstance(receipt, dict) and "command" in receipt
+    with_argv = version == 2 or (version == 3 and has_argv)
+    object_fields(receipt, keys + (("command",) if with_argv else ()))
+    hexadecimal(receipt["id"], (32,))
+    hexadecimal(receipt["log_sha256"], (64,))
+    if receipt["snapshot_sha256"] != digest or type(receipt["exit"]) is not int:
+        raise ContinuityError("Verification receipt does not match the snapshot")
+    environment = object_fields(receipt["environment"], ("os", "architecture", "runner_python", "git"))
+    if not all(isinstance(value, str) for value in environment.values()):
+        raise ContinuityError("Invalid verification environment")
+    if with_argv:
+        argv = strings(receipt["command"])
+        if not argv or not argv[0] or any("\0" in arg for arg in argv):
+            raise ContinuityError("Invalid historical verification command")
+
+
 def safe_path(value):
     components = value.split("/")
     if (any(part.lower() in {"", ".", "..", ".git"} for part in components)
@@ -115,16 +133,36 @@ class Handoff:
 
     @classmethod
     def from_record(cls, record):
-        object_fields(record, ("format", "version", "task", "objective", "context", "artifact", "verification"))
-        version = record["version"]
-        if record["format"] != FORMAT or type(version) is not int or version not in (1, 2):
+        version = record.get("version") if isinstance(record, dict) else None
+        if type(version) is not int or version not in (1, 2, 3) or record.get("format") != FORMAT:
             raise ContinuityError("Unsupported handoff format or version")
+        keys = ("format", "version", "task", "objective", "context", "artifact", "verification")
+        object_fields(record, keys + (("lineage", "historical_verification") if version == 3 else ()))
         hexadecimal(record["task"], (32,))
         artifact = object_fields(record["artifact"], ("id", "base", "sha256", "selected_untracked",
                                                       "git_binary_patch_base64"))
         hexadecimal(artifact["id"], (32,))
         base = hexadecimal(artifact["base"], (40, 64))
         digest = hexadecimal(artifact["sha256"], (64,))
+        if version == 3:
+            if not isinstance(record["lineage"], list):
+                raise ContinuityError("Invalid checkpoint ancestry")
+            seen = {artifact["id"]: digest}
+            for ancestor in record["lineage"]:
+                object_fields(ancestor, ("id", "sha256"))
+                ancestor_id = hexadecimal(ancestor["id"], (32,))
+                hexadecimal(ancestor["sha256"], (64,))
+                if ancestor_id in seen:
+                    raise ContinuityError("Checkpoint ancestry contains a repeated checkpoint")
+                seen[ancestor_id] = ancestor["sha256"]
+            if not isinstance(record["historical_verification"], list):
+                raise ContinuityError("Invalid historical receipts")
+            for item in record["historical_verification"]:
+                object_fields(item, ("checkpoint", "receipt"))
+                checkpoint = hexadecimal(item["checkpoint"], (32,))
+                if checkpoint not in seen:
+                    raise ContinuityError("Historical receipt does not reference this lineage")
+                validate_receipt(item["receipt"], seen[checkpoint], version)
         includes = [safe_path(item) for item in strings(artifact["selected_untracked"])]
         if sorted(set(includes)) != includes:
             raise ContinuityError("Selected paths must be sorted and unique")
@@ -141,22 +179,8 @@ class Handoff:
             raise ContinuityError("Handoff snapshot checksum is invalid")
         if not isinstance(record["verification"], list):
             raise ContinuityError("Invalid verification receipts")
-        receipt_keys = ("id", "snapshot_sha256", "exit", "log_sha256", "environment")
-        if version == 2:
-            receipt_keys += ("command",)
         for receipt in record["verification"]:
-            object_fields(receipt, receipt_keys)
-            hexadecimal(receipt["id"], (32,))
-            hexadecimal(receipt["log_sha256"], (64,))
-            if receipt["snapshot_sha256"] != digest or type(receipt["exit"]) is not int:
-                raise ContinuityError("Verification receipt does not match the snapshot")
-            environment = object_fields(receipt["environment"], ("os", "architecture", "runner_python", "git"))
-            if not all(isinstance(value, str) for value in environment.values()):
-                raise ContinuityError("Invalid verification environment")
-            if version == 2:
-                argv = strings(receipt["command"])
-                if not argv or not argv[0] or any("\0" in arg for arg in argv):
-                    raise ContinuityError("Invalid historical verification command")
+            validate_receipt(receipt, digest, version)
         return cls(record, patch)
 
     @classmethod
@@ -175,10 +199,13 @@ class Handoff:
             raise ContinuityError("Invalid handoff JSON") from error
 
     @classmethod
-    def export(cls, manifest, *, with_check_commands=False):
+    def export(cls, manifest, *, with_check_commands=False, with_lineage=False):
         keys = ("task", "objective", "context", "artifact", "verification")
         record = {key: manifest[key] for key in keys}
         record.update(format=FORMAT, version=2 if with_check_commands else 1)
+        if with_lineage:
+            record.update(version=3, lineage=manifest["lineage"],
+                          historical_verification=manifest.get("historical_verification", []))
         record["context"] = {"note": record["context"]["note"], **{
             key: record["context"].get(key, []) for key in CONTEXT_LISTS
         }}
@@ -234,6 +261,9 @@ class Handoff:
             result["reconciliation"], _ = self.reconcile(repository, destination)
         if show_patch:
             result["git_patch"] = self.patch.decode("utf-8", errors="backslashreplace")
+        if "lineage" in self.record:
+            result["lineage"] = self.record["lineage"]
+            result["historical_verification"] = self.record["historical_verification"]
         return result
 
     def reconcile(self, repository, destination):
