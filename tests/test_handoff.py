@@ -124,3 +124,59 @@ class PortableHandoffTests(unittest.TestCase):
         (self.into / "keep").touch()
         self.assertIn("fresh", self.receive(code=2)["error"])
         self.assertTrue((self.into / "keep").exists())
+
+    def advance(self, path, content):
+        (self.clone / path).write_text(content)
+        git(self.clone, "add", path)
+        git(self.clone, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Advance destination")
+        return git(self.clone, "rev-parse", "HEAD").decode().strip()
+
+    def preview_reconciliation(self):
+        return self.command(self.receiver_db, "inspect-handoff", self.bundle, "--repository", self.clone,
+                            "--preview-reconcile")
+
+    def reconcile_at(self, base, *, code=0):
+        return self.command(self.receiver_db, "import-handoff", self.bundle, "--repository", self.clone,
+                            "--into", self.into, "--reconcile-at", base, code=code)
+
+    def test_clean_reconciliation_keeps_advanced_files_and_refreshes_verification(self):
+        head = self.advance("independent.txt", "advanced\n")
+        preview = self.preview_reconciliation()
+        self.assertTrue(preview["drifted"])
+        self.assertEqual(preview["destination_base"], head)
+        self.assertEqual(preview["overlapping_paths"], [])
+        self.assertEqual(preview["reconciliation"]["state"], "clean")
+        self.assertFalse(self.into.exists())
+        result = self.reconcile_at(head)
+        self.assertEqual(result["digest"], preview["reconciliation"]["snapshot_sha256"])
+        self.assertNotEqual(result["digest"], result["source_sha256"])
+        self.assertNotEqual(result["checkpoint"], result["source_checkpoint"])
+        self.assertEqual((self.into / "independent.txt").read_text(), "advanced\n")
+        self.assertEqual((self.into / "calc.py").read_text(), "VALUE = 3\n")
+        self.assertTrue(self.reconcile_at(head)["already_imported"])
+        inspection = self.command(self.receiver_db, "inspect", self.task)
+        self.assertEqual(inspection["verification"], [])
+        self.assertEqual(inspection["sender_reported_verification"][0]["snapshot_sha256"], result["source_sha256"])
+        self.command(self.receiver_db, "verify", self.task, "--command",
+                     f"{sys.executable} -c 'from calc import VALUE; assert VALUE == 3'", owner=result["token"])
+        self.assertTrue(self.command(self.receiver_db, "inspect", self.task)["verification"][0]["matches"])
+        self.assertEqual(git(self.clone, "status", "--porcelain"), b"")
+
+    def test_exact_restore_and_conflict_report_are_available_after_drift(self):
+        head = self.advance("calc.py", "VALUE = 44\n")
+        preview = self.preview_reconciliation()
+        self.assertEqual(preview["overlapping_paths"], ["calc.py"])
+        self.assertEqual(preview["reconciliation"], {"state": "conflict", "conflict_paths": ["calc.py"]})
+        self.assertIn("conflict", self.reconcile_at(head, code=2)["error"])
+        self.assertFalse(self.into.exists())
+        self.assertEqual((self.clone / "calc.py").read_text(), "VALUE = 44\n")
+        self.receive()
+        self.assertEqual((self.into / "calc.py").read_text(), "VALUE = 3\n")
+
+    def test_reconciliation_rejects_a_moved_head(self):
+        old = self.advance("independent.txt", "first\n")
+        self.preview_reconciliation()
+        self.advance("independent.txt", "second\n")
+        self.assertIn("HEAD moved", self.reconcile_at(old, code=2)["error"])
+        self.assertFalse(self.into.exists())

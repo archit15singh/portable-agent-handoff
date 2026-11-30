@@ -141,10 +141,13 @@ class Store:
             snapshot = self.latest(conn, owner)
             return self._manifest(conn, owner, snapshot, with_patch=with_patch)
 
-    def import_handoff(self, handoff, repository, destination):
+    def import_handoff(self, handoff, repository, destination, *, reconcile_base=None):
         artifact = handoff.artifact
         task_id = handoff.record["task"]
         destination = Path(destination).resolve()
+        payload_key = handoff.payload_digest
+        if reconcile_base:
+            payload_key = hashlib.sha256(f"{payload_key}:{reconcile_base}".encode()).hexdigest()
         created = None
         try:
             with self.connection(write=True) as conn:
@@ -153,7 +156,7 @@ class Store:
                 ).fetchone()
                 if existing is not None:
                     if (existing["payload_sha256"], existing["destination"]) != (
-                        handoff.payload_digest, str(destination)
+                        payload_key, str(destination)
                     ):
                         raise ContinuityError("Task already imported with a different payload or destination")
                     current = self.task(conn, task_id)
@@ -163,12 +166,25 @@ class Store:
                     }
                 if conn.execute("SELECT 1 FROM task WHERE id = ?", (task_id,)).fetchone() is not None:
                     raise ContinuityError("A local task has the same ID; use an independent database")
-                handoff.inspect(repository)
+                inspected = handoff.inspect(repository)
                 if destination.exists():
                     raise ContinuityError("Import requires a fresh destination path")
                 selected = artifact["selected_untracked"]
-                created = restore(repository, destination, artifact["base"], handoff.patch)
-                if fingerprint(*capture(created, selected)) != artifact["sha256"]:
+                base, patch, digest, checkpoint_id = (
+                    artifact["base"], handoff.patch, artifact["sha256"], artifact["id"],
+                )
+                if reconcile_base:
+                    if reconcile_base != inspected["destination_base"]:
+                        raise ContinuityError("Destination HEAD moved since preview; inspect the handoff again")
+                    if reconcile_base == base:
+                        raise ContinuityError("Destination already matches the saved base; use exact import")
+                    reconciliation, patch = handoff.reconcile(repository, reconcile_base)
+                    if patch is None:
+                        paths = ", ".join(reconciliation["conflict_paths"])
+                        raise ContinuityError(f"Reconciliation {reconciliation['state']}" + (f": {paths}" if paths else ""))
+                    base, digest, checkpoint_id = reconcile_base, reconciliation["snapshot_sha256"], new_id()
+                created = restore(repository, destination, base, patch)
+                if fingerprint(*capture(created, selected)) != digest:
                     raise ContinuityError("Restored workspace differs from the saved checkpoint")
                 token, recovery = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 conn.execute(
@@ -179,20 +195,20 @@ class Store:
                 note = context.pop("note")
                 conn.execute(
                     "INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (artifact["id"], task_id, artifact["base"], handoff.patch,
-                     artifact["sha256"], json.dumps(selected), note, json.dumps(context)),
+                    (checkpoint_id, task_id, base, patch, digest, json.dumps(selected), note, json.dumps(context)),
                 )
-                conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (artifact["id"], task_id))
+                conn.execute("UPDATE task SET checkpoint = ? WHERE id = ?", (checkpoint_id, task_id))
                 conn.execute(
                     "INSERT INTO handoff_import VALUES (?, ?, ?, ?)",
-                    (task_id, handoff.payload_digest, str(destination), json.dumps(handoff.record["verification"])),
+                    (task_id, payload_key, str(destination), json.dumps(handoff.record["verification"])),
                 )
         except BaseException:
             if created is not None:
                 git(repository, "worktree", "remove", "--force", str(created))
             raise
         return {
-            "task": task_id, "checkpoint": artifact["id"], "digest": artifact["sha256"],
+            "task": task_id, "checkpoint": checkpoint_id, "digest": digest,
+            "source_checkpoint": artifact["id"], "source_sha256": artifact["sha256"],
             "workspace": str(created), "token": token, "recovery_key": recovery, "already_imported": False,
         }
 

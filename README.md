@@ -26,3 +26,13 @@ Use a separate receiver database and an unused worktree path. The receiver clone
 5. On the receiver, run `continuity inspect-handoff handoff.json --repository /path/to/receiver-clone`. Restore with `continuity --db receiver.sqlite import-handoff handoff.json --repository /path/to/receiver-clone --into /path/to/new-worktree`. Save the new token and recovery key privately before continuing.
 
 Import restores the saved commit into a fresh, detached worktree and checks the result against the original fingerprint. It leaves the clone's current branch in place. Imported test results are historical assertions from the sender. Verify locally with the new owner token when current evidence is required.
+
+### Restore after the receiver branch moved
+
+The preview shows the saved base, the receiver's current HEAD, and overlapping paths. Exact import still restores the saved revision. To check whether the unfinished work can apply to the receiver's HEAD, run:
+
+```sh
+continuity inspect-handoff handoff.json --repository /path/to/receiver-clone --preview-reconcile
+```
+
+If the result is `clean`, pass the reported `destination_base` to `import-handoff --reconcile-at HEAD_FROM_PREVIEW`. If the branch has moved again, preview again. Conflicts are reported without modifying the clone or creating the requested worktree. A clean reconciliation creates a new checkpoint fingerprint. The sender's receipts retain the original fingerprint and the recipient can run fresh checks.

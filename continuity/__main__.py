@@ -41,10 +41,12 @@ def parser():
     preview = commands.add_parser("inspect-handoff", help="validate a portable checkpoint and preview its contents")
     preview.add_argument("bundle")
     preview.add_argument("--repository", required=True)
+    preview.add_argument("--preview-reconcile", action="store_true", help="test application against the current HEAD")
     receive = commands.add_parser("import-handoff", help="restore a portable checkpoint into a new worktree")
     receive.add_argument("bundle")
     receive.add_argument("--repository", required=True)
     receive.add_argument("--into", required=True)
+    receive.add_argument("--reconcile-at", metavar="PREVIEWED_HEAD", help="apply against the explicit previewed HEAD")
     examine = task_command("inspect", "compare a workspace with its checkpoint", owner=False)
     examine.add_argument("--workspace")
 
@@ -84,9 +86,10 @@ def parser():
 
 def execute(args, store):
     if args.action == "inspect-handoff":
-        return Handoff.read(args.bundle).inspect(args.repository), 0
+        return Handoff.read(args.bundle).inspect(args.repository, preview_reconcile=args.preview_reconcile), 0
     if args.action == "import-handoff":
-        return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into), 0
+        return store.import_handoff(Handoff.read(args.bundle), args.repository, args.into,
+                                    reconcile_base=args.reconcile_at), 0
     if args.action == "start":
         return store.create(args.workspace, args.objective), 0
     task = args.task
