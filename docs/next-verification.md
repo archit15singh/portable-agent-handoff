@@ -16,7 +16,7 @@ With working access to the OpenCode models, run:
 python -m evals.cross_host_agent
 ```
 
-The JSON receipt reports restore integrity, runtime exit, and behavioral grading separately. [Hosted pilot workflow](https://github.com/archit15singh/checkpoint-ferry/actions/workflows/cross-host-agent.yml)
+The JSON receipt reports restore integrity, runtime exit, and behavioral grading separately. [Hosted pilot workflow](https://github.com/archit15singh/worktree-relay/actions/workflows/cross-host-agent.yml)
 
 ## Operator comparison
 

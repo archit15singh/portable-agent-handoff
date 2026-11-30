@@ -1,16 +1,16 @@
 [project]
 name = "portable-agent-handoff"
 version = "0.2.0"
-description = "Checkpoint Ferry carries unfinished Git work between agents and machines"
+description = "Worktree Relay carries unfinished Git work between agents and machines"
 requires-python = ">=3.11"
 readme = "README.md"
 
 [project.urls]
-Repository = "https://github.com/archit15singh/checkpoint-ferry"
-Issues = "https://github.com/archit15singh/checkpoint-ferry/issues"
+Repository = "https://github.com/archit15singh/worktree-relay"
+Issues = "https://github.com/archit15singh/worktree-relay/issues"
 
 [project.scripts]
-checkpoint-ferry = "continuity.__main__:main"
+worktree-relay = "continuity.__main__:main"
 continuity = "continuity.__main__:main"
 
 [build-system]

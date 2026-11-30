@@ -198,7 +198,7 @@ def execute(args, store):
 
 def main():
     executable = Path(sys.argv[0]).stem
-    prog = executable if executable in {"checkpoint-ferry", "continuity"} else "python -m continuity"
+    prog = executable if executable in {"worktree-relay", "continuity"} else "python -m continuity"
     args = parser(prog).parse_args()
     try:
         stateless = args.action in {"publish-handoff", "fetch-handoff", "list-handoffs"} or (

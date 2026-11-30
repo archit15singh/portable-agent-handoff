@@ -1,6 +1,6 @@
-# Checkpoint Ferry
+# Worktree Relay
 
-Pick up unfinished Git work in another clone, with another coding agent, or on another machine. Checkpoint Ferry carries the actual changes, the files you select, a handoff note, and the checks you recorded. The recipient can inspect the bundle, restore it into a fresh worktree, and send the next checkpoint back under the same task ID.
+Pick up unfinished Git work in another clone, with another coding agent, or on another machine. Worktree Relay carries the actual changes, the files you select, a handoff note, and the checks you recorded. The recipient can inspect the bundle, restore it into a fresh worktree, and send the next checkpoint back under the same task ID.
 
 Use it when a branch and a chat summary would leave the next person rebuilding the working state.
 
@@ -9,11 +9,11 @@ Use it when a branch and a chat summary would leave the next person rebuilding t
 Requires Python 3.11+ and Git. Use an active virtual environment.
 
 ```sh
-python -m pip install 'git+https://github.com/archit15singh/checkpoint-ferry.git'
-checkpoint-ferry --help
+python -m pip install 'git+https://github.com/archit15singh/worktree-relay.git'
+worktree-relay --help
 ```
 
-Install Codex CLI or OpenCode on the receiving machine if you want Checkpoint Ferry to launch it. The `continuity` command also works with existing scripts.
+Install Codex CLI or OpenCode on the receiving machine if you want Worktree Relay to launch it. The `continuity` command also works with existing scripts.
 
 ## Try a handoff locally
 
@@ -33,20 +33,20 @@ printf 'Review the draft wording.\n' > "$demo/source/notes.txt"
 json_field() {
   python -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
 }
-started=$(checkpoint-ferry --db "$demo/sender.sqlite" start "$demo/source" --objective 'Finish the draft')
+started=$(worktree-relay --db "$demo/sender.sqlite" start "$demo/source" --objective 'Finish the draft')
 task=$(printf '%s' "$started" | json_field task)
 owner=$(printf '%s' "$started" | json_field token)
 unset started
 
-CONTINUITY_OWNER="$owner" checkpoint-ferry --db "$demo/sender.sqlite" checkpoint "$task" \
+CONTINUITY_OWNER="$owner" worktree-relay --db "$demo/sender.sqlite" checkpoint "$task" \
   --include notes.txt --note 'Review notes.txt before polishing change.txt.'
-CONTINUITY_OWNER="$owner" checkpoint-ferry --db "$demo/sender.sqlite" verify "$task" \
+CONTINUITY_OWNER="$owner" worktree-relay --db "$demo/sender.sqlite" verify "$task" \
   --command 'grep -Fx ready change.txt'
 unset owner
 
-checkpoint-ferry --db "$demo/sender.sqlite" export-handoff "$task" --with-lineage > "$demo/handoff.json"
-checkpoint-ferry inspect-handoff "$demo/handoff.json" --repository "$demo/receiver" --show-patch
-checkpoint-ferry --db "$demo/receiver.sqlite" import-handoff "$demo/handoff.json" \
+worktree-relay --db "$demo/sender.sqlite" export-handoff "$task" --with-lineage > "$demo/handoff.json"
+worktree-relay inspect-handoff "$demo/handoff.json" --repository "$demo/receiver" --show-patch
+worktree-relay --db "$demo/receiver.sqlite" import-handoff "$demo/handoff.json" \
   --repository "$demo/receiver" --into "$demo/restored"
 
 cat "$demo/restored/change.txt" "$demo/restored/notes.txt"
@@ -67,6 +67,6 @@ The receiving clone needs the saved Git base. Checkpoints capture working file c
 
 A live pilot carried a failing Click reproduction from Codex on macOS to OpenCode on GitHub-hosted Linux. The receiver restored the exact checkpoint and completed the fix in one worktree. An independent grader checked the result. [Pilot and reproduction](docs/next-verification.md)
 
-Checkpoint Ferry grew out of the Worktree Ledger research prototype. [Worktree Ledger](https://github.com/archit15singh/worktree-ledger)
+Worktree Relay grew out of the Worktree Ledger research prototype. [Worktree Ledger](https://github.com/archit15singh/worktree-ledger)
 
 Run `python -m unittest discover -s tests -v` from a checkout. [Roadmap](docs/roadmap.md)
