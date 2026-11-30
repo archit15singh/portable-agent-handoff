@@ -1,0 +1,34 @@
+name: Hosted handoff verification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hosted-handoff.yml'
+      - 'continuity/**'
+      - 'evals/hosted_receiver.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/hosted-handoff.yml'
+      - 'continuity/**'
+      - 'evals/hosted_receiver.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  receive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: >-
+          python -m evals.hosted_receiver
+          --checkpoint d2f77fb4b9c14e9f8290b83eece65b22
+          --payload-sha256 6fbfe48e8f6ce909fa7158366f3dab24331154787f03569c17b9678e8df75ef9
